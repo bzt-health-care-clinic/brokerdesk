@@ -127,7 +127,8 @@ try {
   assert.match(original.filename,/^SYNH01-\d{8}-Pembridge-home\.bdzip$/);
   assert.equal(original.manifest.system,"new-business");
   assert.equal(original.manifest.preflight.passed,true);
-  assert(original.manifest.preflight.warnings.some(w=>w.code==="INTAKE_QUOTE_AGE"));
+  assert.equal(original.manifest.preflight.keyin_dates.status,"UNVERIFIED");
+  assert(!original.manifest.preflight.warnings.some(w=>w.code==="INTAKE_QUOTE_AGE"));
   const unpacked=readBdzip(original.archive);
   assert(unpacked.has("case.json")); assert(unpacked.has("document-records.json"));
   assert.equal([...unpacked.keys()].filter(p=>p.startsWith("documents/")).length,2);
@@ -158,7 +159,7 @@ try {
   assert.equal(occupancyRow.value,"Owner Occupied");
   assert(occupancyRow.evidence.some(source=>source.documentId===importedQuote.id&&source.page===1));
   assert.equal(pilot.listInbox("new-business").length,1);
-  assert(pilot.listInbox("new-business")[0].warnings.some(w=>w.code==="INTAKE_QUOTE_AGE"));
+  assert(!pilot.listInbox("new-business")[0].warnings.some(w=>w.code==="INTAKE_QUOTE_AGE"));
   assert.equal(pilot.listInbox("policy-change").length,0);
   const duplicate=pilot.importArchive(original.archive,original.filename);
   assert.equal(duplicate.duplicate,true);

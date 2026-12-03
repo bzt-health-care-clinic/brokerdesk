@@ -255,3 +255,5 @@ button,a,input,textarea,[role="button"],[tabindex] { -webkit-tap-highlight-color
 /* Auditor worksheet can exceed several viewports: size tabs by content rather than shrinking flex children into a large empty scroll tail. */
 .keyin-panel { display:block; }
 .keyin-panel .case-tabs { min-height:auto; }
+
+.qa-source-link { display:block; margin-top:3px; color:#245d52; font-size:12px; text-decoration:underline; overflow-wrap:anywhere; }

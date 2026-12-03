@@ -169,6 +169,13 @@ assert.equal(activeParsedSources({...record,currentSourceHash:'changed'}).length
 assert.equal(classifyDocument('combined-auto.pdf','application/pdf',autoPages[1].text).documentType,'AUTO_QUOTE');
 assert.equal(classifyDocument('combined-auto.pdf','application/pdf',dashHeader.text).documentType,'DASH');
 assert.equal(classifyDocument('combined-auto.pdf','application/pdf',clean.text).documentType,'MVR');
+const oafFooter='CSIO - Ontario Application for Automobile Insurance ON1001e 202506 Page 6 of 7 Document ID: SAMPLE';
+for(const notes of ['Registered ownership needs review','Broker note: MVR & AutoPlus ordered and received']){
+  const continuation=notes+'\n'+oafFooter;
+  assert.equal(classifyDocument('stored-document.pdf','application/pdf',continuation).documentType,'OTHER');
+  assert.equal(classifyDocument('oaf1-application.pdf','application/pdf',continuation).documentType,'AUTO_APPLICATION');
+}
+assert.equal(classifyDocument('stored-document.pdf','application/pdf','ONTARIO Driving Record\n'+oafFooter).documentType,'MVR');
 
 const converted=pdfLayoutPage([{str:'VIN',transform:[10,0,0,10,30,100],width:20,height:10,hasEOL:true},
  {str:VIN,transform:[10,0,0,10,30,120],width:85,height:10}],{width:600,height:800,transform:[1,0,0,-1,0,800]},1);

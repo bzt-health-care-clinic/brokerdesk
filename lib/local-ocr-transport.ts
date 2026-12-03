@@ -25,7 +25,7 @@ export class HttpLocalTesseractTransport {
     const response=await fetch(this.endpoint,{ method:"POST",body:form });
     const result=await response.json().catch(()=>({})) as RawExtractedDocument & {error?:string;code?:string};
     if (!response.ok) throw Object.assign(new Error(result.error??"Local OCR failed"),{code:result.code??"OCR_LOCAL_FAILED"});
-    if (result.metadata?.provider!=="local_tesseract")
+    if (!["local_tesseract","rapidocr_onnx"].includes(String(result.metadata?.provider)))
       throw new Error("Unexpected local OCR response provider.");
     return result;
   }
@@ -41,6 +41,6 @@ export class LocalTesseractProvider implements ExtractionProvider {
     const file=this.store.get(input.fileId);
     if(!file)throw new Error("Original local image is unavailable.");
     const result=await this.transport.extract(file);
-    return {...result,metadata:{...result.metadata,provider:this.id,requiresBrokerVerification:true}};
+    return {...result,metadata:{...result.metadata,requiresBrokerVerification:true}};
   }
 }

@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { IntakeSupportPanel } from "@/components/intake-support-panel";
+import { NewAppsExportPanel } from "@/components/newapps-export-panel";
 import type { InsuranceCase } from "@/lib/insurance-types";
 import type { UploadedDocumentRecord } from "@/lib/extraction-types";
 import type { IntakeResult } from "@/lib/intake-profile";
@@ -131,6 +132,7 @@ export function SubmissionPanel({data,records,saveState,onCaseSaved,onNavigate}:
     finally{setBusy(false);}
   }
   return <section className="pilot-submission-panel" aria-label="Broker submission preflight">
+    <NewAppsExportPanel key={data.case_id} data={data} records={records} saveState={saveState}/>
     <div className="pilot-section-header">
       <strong>Broker submission · Pilot</strong>
       <small>Intake profile v1 · Manual email attachment</small>
@@ -214,7 +216,8 @@ export function SubmissionPanel({data,records,saveState,onCaseSaved,onNavigate}:
     <div className="pilot-preflight-control">
       <Button size="sm" variant="outline" disabled={busy||saveState!=="saved"}
         onClick={()=>void runPreflight()}>Run intake preflight</Button>
-      {preflight&&<p role="status"><strong>{preflight.passed?"Passed":"Blocked"}</strong> · {preflight.blockers.length} blocker(s) · {preflight.system}</p>}
+      {preflight&&<p role="status"><strong>{preflight.passed?"Intake passed (package transfer only)":"Intake blocked"}</strong> · {preflight.blockers.length} blocker(s) · {preflight.system}</p>}
+      {preflight?.keyin_dates?.applicable&&<p>Key-in date review: {preflight.keyin_dates.status}. Package transfer is not permission to continue Key-in or bind.</p>}
       {(preflight?.warnings?.length ?? 0)>0&&<p className="pilot-warning-head">Warnings ({preflight?.warnings?.length ?? 0}) · submission is allowed if blockers are zero.</p>}
       {preflight?.warnings?.map((warning,i)=><div key={warning.code+"-"+i} className="pilot-preflight-warning" role="status"><strong>{warning.code}</strong> {warning.message}</div>)}
       {preflight?.blockers.map((b,i)=><div key={i} className="pilot-preflight-issue">

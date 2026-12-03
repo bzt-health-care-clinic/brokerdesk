@@ -59,7 +59,7 @@ export async function extractPdfPage(options:{
     const text=helpers.normalize(extracted.text??extracted.pages?.map(p=>p.text??"").join("\n")??"");
     if(!text.trim())throw Object.assign(new Error("OCR returned no text."),{code:"OCR_EMPTY_RESULT"});
     const provider=String(extracted.metadata?.provider??"");
-    if(!["local_tesseract","paddle_ocr","ocr_space"].includes(provider))
+    if(!["local_tesseract", "rapidocr_onnx","paddle_ocr","ocr_space"].includes(provider))
       throw Object.assign(new Error("Untrusted OCR provider."),{code:"OCR_UNTRUSTED_PROVIDER"});
     const geometry=helpers.geometry(extracted.pages?.[0] as ExtractedPage|undefined,layout,pageNumber);
     return {page:pageNumber,pageNumber,text,width:geometry.width,height:geometry.height,

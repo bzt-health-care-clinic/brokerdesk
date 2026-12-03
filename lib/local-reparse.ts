@@ -9,7 +9,7 @@ export function savedText(raw?: RawExtractedDocument) {
   return raw?.rawText?.trim() || raw?.text?.trim() || raw?.normalizedText?.trim() || raw?.pages?.map(savedPageText).join("\n").trim() || "";
 }
 export function hasReusableText(record: UploadedDocumentRecord) {
-  if (record.currentSourceHash === "MISSING") return false;
+  if (record.currentSourceHash === "MISSING" || (record.staleExtraction && !record.sourceHash)) return false;
   if (record.sourceHash && record.currentSourceHash && record.sourceHash !== record.currentSourceHash) return false;
   return record.packagePages?.length ? record.packagePages.some(p => p.extractionStatus === "COMPLETE" && savedPageText(p).trim()) : Boolean(savedText(record.raw)) && record.raw?.metadata?.status !== "FAILED";
 }

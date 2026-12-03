@@ -47,3 +47,7 @@ next-env.d.ts
 /outputs/
 /work/
 /.brokerdesk-integration/
+
+# Locally generated synthetic assets are outside the source delivery.
+/tests/fixtures/p0-v1/*.pdf
+/tests/fixtures/p0-v1/*.gold.json

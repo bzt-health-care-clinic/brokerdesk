@@ -3,6 +3,14 @@ import { hasReusableText, savedText } from "./local-reparse.ts";
 import { reusablePage } from "./pdf-page-ocr-status.ts"; // Step 5B-03
 
 export function documentOcrUi(record: UploadedDocumentRecord, providerState: string, busy = false) {
+  if (record.staleExtraction && !record.sourceHash) {
+    return {
+      summary: "Historical extraction only. Replace with the current original to extract again.",
+      fieldCount: 0, chars: 0, reparseLabel: "Reparse saved text (local)",
+      ocrLabel: "OCR document", regenerateLabel: "Regenerate OCR (local CPU)",
+      showOcr: false, showRegenerate: false, canReparse: false, canOcr: false, canRegenerate: false,
+    };
+  }
   const pdf = record.mimeType === "application/pdf" || /\.pdf$/i.test(record.fileName);
   const supportsOcr = pdf || record.mimeType.startsWith("image/") || /\.(png|jpe?g|webp|tiff?|bmp)$/i.test(record.fileName);
   const pages = record.packagePages ?? [];
@@ -19,7 +27,7 @@ export function documentOcrUi(record: UploadedDocumentRecord, providerState: str
   const failed = record.state === "FAILED" || record.raw?.metadata?.status === "FAILED";
   const required = record.staleExtraction || /Re-extraction required/i.test(record.error ?? "");
   const complete = reusable && !partial;
-  const cloudText = record.raw?.metadata?.provider === "local_tesseract" || pages.some(p => ["ocr_space","paddle_ocr","local_tesseract"].includes(p.extractionProvider));
+  const cloudText = ["local_tesseract", "rapidocr_onnx"].includes(String(record.raw?.metadata?.provider)) || pages.some(p => ["ocr_space","paddle_ocr","local_tesseract", "rapidocr_onnx"].includes(p.extractionProvider));
   let status: string;
   if (failed) status = "OCR failed · manual review available";
   else if (partial) status = "Partial PDF processing · missing/failed pages need extraction";

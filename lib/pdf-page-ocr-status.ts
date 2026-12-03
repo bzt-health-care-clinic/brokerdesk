@@ -33,7 +33,7 @@ export function isOcrUnavailable(error:unknown){
 }
 
 /** A machine-recognized VIN is not a Broker source-bound Ownership attestation. */
-export function ownershipNeedsSourceVerification(record:UploadedDocumentRecord, sections:LogicalDocument[]){
+export function ownershipNeedsSourceVerification(record:UploadedDocumentRecord, sections:Pick<LogicalDocument, "startPage" | "endPage">[]){
   return (record.packagePages??[]).some(page =>
     sections.some(section => page.page >= (section.startPage??1) &&
       page.page <= (section.endPage??section.startPage??1)) &&

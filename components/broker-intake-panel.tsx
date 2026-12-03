@@ -10,6 +10,8 @@ import { ownershipReceiptStatus } from "@/lib/ownership-receipt";
 import { POLICY_CHANGE_TRANSACTIONS } from "@/lib/policy-change";
 import { hasOwnershipSectionForVehicle, confirmVehicleOwnership } from "@/lib/broker-file-intake";
 
+import {SigningRecordReminders} from "@/components/signing-record-reminders";
+
 type Props={data:InsuranceCase;records:UploadedDocumentRecord[];onChange:(next:InsuranceCase)=>void};
 const isAuto=(item:InsuranceCase)=>item.case_type==="new_auto"||item.case_type==="auto_policy_change";
 const isChange=(item:InsuranceCase)=>item.case_type==="auto_policy_change"||item.case_type==="home_policy_change";
@@ -99,6 +101,7 @@ export function BrokerIntakePanel({data,records,onChange}:Props){
         Broker checks originals here, then confirms the applicable Key-in fields in Broker Review.
         The Auditor will receive Broker-confirmed information after the reviewed BDZIP integration.</p>
     </header>
+    <SigningRecordReminders caseId={data.case_id} records={records}/>
     <section className="broker-intake-section" aria-label="Submission identity">
       <h3>1 · Identify the submission</h3>
       <div className="broker-intake-fields">

@@ -29,6 +29,17 @@ assert.deepEqual(parsed.entities.filter(e=>e.kind==='VEHICLE').map(e=>e.data.vin
 assert.equal(parsed.entities.find(e=>e.kind==='DRIVER').data.dob,'1980-10-22');
 assert(parsed.entities.every(e=>Object.values(e.fieldEvidence).flat().every(proof=>proof.page===3 && proof.boundingBox)));
 assert.equal(parsed.entities[0].data.vehicleUse,undefined,'Checkbox positions cannot be interpreted from selectable text.');
+const groupedAuto=page(3,[
+  ...auto.blocks.filter(c=>!(c.boundingBox.y===312 && c.boundingBox.x>=42)),
+  b([...vin1].join(' '),42,313.6,76),b(vin2,174,313.6,70),
+]);
+const groupedResult=parseSignedApplication(raw([groupedAuto]),'AUTO_APPLICATION');
+assert.deepEqual(groupedResult.entities.filter(e=>e.kind==='VEHICLE').map(e=>e.data.vin),[vin1,vin2]);
+assert.equal(groupedResult.entities[0].fieldEvidence.vin[0].page,3);
+const ambiguousAuto=page(3,[...groupedAuto.blocks,b(vin2,43,314,76)]);
+const ambiguousVin=parseSignedApplication(raw([ambiguousAuto]),'AUTO_APPLICATION');
+assert.deepEqual(ambiguousVin.entities.filter(e=>e.kind==='VEHICLE').map(e=>e.data.vin),[vin2]);
+assert(ambiguousVin.warnings.some(w=>w.field==='vin'));
 const history=page(4,[b('Previous Accidents and Insurance Claims',80,245,260),
  b('Date',103,282,25),b('1',35,302,6),b('2019',72,302,21),b('07',108,302,12),b('28',139,302,12),
  b('History of Convictions',87,381,170),b('Date Convicted',66,407,90),

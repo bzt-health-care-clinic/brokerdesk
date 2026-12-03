@@ -1,9 +1,11 @@
+import { reviewKeyInDates, type KeyInDateReview } from "./keyin-date-review.ts";
 import { DEFAULT_RULE_CONFIG, type InsuranceCase, type PolicyChangeTransactionType, type Vehicle } from "./insurance-types.ts";
 import type { DocumentType, UploadedDocumentRecord } from "./extraction-types.ts";
 import { runRules } from "./rule-engine.ts";
 import { runPhase3Rules } from "./phase3-rules.ts";
 import { reviewUploadedDocuments } from "./document-underwriting.ts";
 import { applyDocumentPresence } from "./document-package.ts";
+import { ownershipNeedsSourceVerification } from "./pdf-page-ocr-status.ts";
 import { isSignedEvidenceStillValid } from "./signed-verification.ts";
 import { signedApplicationSelectionValid } from "./signed-application-choice.ts"; // STEP5B04_SIGNED_APPLICATION
 import { isPolicyChange, normalizePolicyChangeTransactions } from "./policy-change.ts";
@@ -22,6 +24,7 @@ export interface IntakeResult {
   rule_engine_version: string;
   blockers: IntakeFinding[];
   warnings: IntakeFinding[];
+  keyin_dates?: KeyInDateReview;
 }
 export interface ChangeAuthorization {
   verified: boolean;
@@ -59,6 +62,8 @@ function validVehicleOwnership(vehicle: Vehicle, index: number, item: InsuranceC
   // Identical VIN in two vehicles is ambiguous, regardless of matching evidence.
   if (item.vehicles.filter(candidate => normalizeVin(candidate.vin) === vin).length !== 1) return false;
   return found.some(({record,section}) => {
+    if (section.subjectId && section.subjectId !== vehicle.id) return false;
+    if (ownershipNeedsSourceVerification(record, [section])) return false;
     const observedVins = (record.parsedSources ?? [])
       .filter(src => src.documentType === "OWNERSHIP" &&
         (!src.logicalDocumentId || src.logicalDocumentId === section.id))
@@ -115,6 +120,7 @@ export function evaluateIntakeProfile(
     "PRIOR_POLICY_ACTIVE","QUOTE_NUMBER_LINE_OF_BUSINESS_CONFLICT",
   ]);
   for (const a of ruleAlerts) if (!a.resolved && a.severity === "high" &&
+    !a.id.startsWith("opcf43-keyin-") && // Key-in-only USED stop; existing conditional support checks below remain.
     !auditorOnly.has(a.code) &&
     !(a.field === "policy_change.uw_status" && a.code === "SUPPORTING_DOCUMENT_MISSING")) {
     push(a.code,a.message,a.field);
@@ -198,5 +204,5 @@ export function evaluateIntakeProfile(
   const unique = new Map(findings.map(f => [`${f.code}|${f.field ?? ""}|${f.vehicle_id ?? ""}`, f]));
   const warnings = evaluateIntakeWarnings(item,records);
   return { passed: unique.size === 0, system, profile_version: INTAKE_PROFILE_VERSION[system],
-    rule_engine_version: INTAKE_RULE_ENGINE_VERSION, blockers: [...unique.values()], warnings };
+    rule_engine_version: INTAKE_RULE_ENGINE_VERSION, blockers: [...unique.values()], warnings, keyin_dates: reviewKeyInDates(item,records) };
 }

@@ -6,7 +6,7 @@ import type { InsuranceCase } from "@/lib/insurance-types";
 import type { UploadedDocumentRecord } from "@/lib/extraction-types";
 import {
   DISCOUNT_TYPES, availableSubjectKeys, allowedSupportDocumentTypes, expectedDiscountSubjectType,
-  proofKey, selectedOpcfCodes, vehicleKey,
+  proofKey, selectedOpcfCodes, vehicleKey, currentOpcf43Vehicle, opcf43SourceMatchesVehicle, opcf43BillOfSaleValid,
   type DiscountKind, type IntakeSupportProof, type SelectedDiscount, type SupportPurpose,
 } from "@/lib/intake-support-evidence";
 import { pilotDiscountReview, pilotSelectOpcf43Vehicle, pilotSupportProof, pilotWarningFacts } from "@/lib/pilot-client";
@@ -30,10 +30,10 @@ function ProofEditor({data,records,purpose,code,subjectKey,label,onCaseSaved}:Pr
   const [signer,setSigner]=useState("");
   const [busy,setBusy]=useState(false);
   const [message,setMessage]=useState("");
-  const choices=useMemo(()=>proofOptions(records,allowedSupportDocumentTypes(purpose,code)),[records,purpose,code]);
+  const choices=useMemo(()=>proofOptions(records,allowedSupportDocumentTypes(purpose,code)).filter(choice=>purpose!=="OPCF43"||opcf43SourceMatchesVehicle(data,subjectKey,records,choice.documentId,choice.logicalDocumentId)),[data,records,purpose,code,subjectKey]);
   const existing=(data.intake_support_evidence??[]).find(p=>proofKey(p)===proofKey({
     purpose,code,subject_key:subjectKey
-  }));
+  })&&(purpose!=="OPCF43"||opcf43BillOfSaleValid(data,p,records)));
   const selected=choices.find(x=>x.id===choice)??choices[0];
   async function save(action:"verify"|"revoke"){
     if(!subjectKey){setMessage("Select an active vehicle or driver.");return;}
@@ -42,7 +42,7 @@ function ProofEditor({data,records,purpose,code,subjectKey,label,onCaseSaved}:Pr
       setMessage("Select the policyholder who signed and enter the exact signed page.");return;
     }
     if(action==="verify"&&!window.confirm("I opened this source and manually verified that it supports "+label+
-      (purpose==="SIGNED_OPCF"?" and contains the named policyholder's actual signature on the recorded page.":".")))return;
+      (purpose==="OPCF43"?" for "+subjectKey+" / VIN "+(currentOpcf43Vehicle(data,subjectKey)?.vin??"UNVERIFIED")+". This confirms support only, not factory-new eligibility.":purpose==="SIGNED_OPCF"?" and contains the named policyholder's actual signature on the recorded page.":".")))return;
     setBusy(true);setMessage("");
     try{
       const next=await pilotSupportProof(data.case_id,{
@@ -57,6 +57,7 @@ function ProofEditor({data,records,purpose,code,subjectKey,label,onCaseSaved}:Pr
   }
   return <div className="pilot-proof-row">
     <p><strong>{label}</strong> · {subjectKey||"select a vehicle"}</p>
+    {purpose==="OPCF43"&&<p>Bill of Sale must belong to vehicle {subjectKey} / VIN {currentOpcf43Vehicle(data,subjectKey)?.vin||"UNVERIFIED"}. Lease/Ownership are not substitutes. Linking support does not establish factory-new eligibility.</p>}
     {existing?<div>
       <small>Verified {existing.document_type}, source {existing.document_id}, {existing.verified_at.slice(0,16)}
         {existing.signature_page?" · signed p."+existing.signature_page:""}</small>
@@ -83,7 +84,7 @@ function ProofEditor({data,records,purpose,code,subjectKey,label,onCaseSaved}:Pr
             onChange={e=>setPage(e.target.value)}/></label>
       </>}
       <Button size="sm" variant="outline" disabled={busy||!choices.length||!subjectKey}
-        onClick={()=>void save("verify")}>Verify and link evidence</Button>
+        onClick={()=>void save("verify")}>{purpose==="OPCF43"?"Verify this vehicle and VIN against Bill of Sale":"Verify and link evidence"}</Button>
     </div>}
     {message&&<small role="status">{message}</small>}
   </div>;
@@ -122,7 +123,7 @@ export function IntakeSupportPanel({data,records,onCaseSaved}:Props){
     try{
       const next=await pilotSelectOpcf43Vehicle(data.case_id,key,Boolean(key));
       onCaseSaved(next);
-      setMessage(key?"OPCF 43 target vehicle recorded; now link its own Bill of Sale or Lease Agreement.":
+      setMessage(key?"OPCF 43 target vehicle recorded; now link its own Bill of Sale.":
         "OPCF 43 target vehicle selection cleared.");
     }catch(error){setMessage(error instanceof Error?error.message:"Cannot assign OPCF 43 vehicle.");}
     finally{setBusy(false);}
@@ -161,7 +162,8 @@ export function IntakeSupportPanel({data,records,onCaseSaved}:Props){
       {selected.map((entry,index)=>{
         const is43=entry.code==="43";
         const mustSaveVehicle=is43 && !entry.subject_key && vehicles.length>1;
-        const subject=entry.subject_key ??
+        const explicitVehicle=is43&&entry.subject_key?currentOpcf43Vehicle(data,entry.subject_key):undefined;
+        const subject=(explicitVehicle?vehicleKey(explicitVehicle):entry.subject_key) ??
           (vehicles.length===1?vehicles[0]:
             mustSaveVehicle?data.intake_opcf43_vehicle_target?.vehicle_key??"":
               endorsementVehicle[entry.code]??"");
@@ -186,7 +188,7 @@ export function IntakeSupportPanel({data,records,onCaseSaved}:Props){
           </label>}
           <ProofEditor data={data} records={records} onCaseSaved={onCaseSaved}
             purpose={is43?"OPCF43":"SIGNED_OPCF"} code={entry.code} subjectKey={subject}
-            label={is43?"OPCF 43 Bill of Sale / Lease Agreement":"OPCF "+entry.code+" signed endorsement"}/>
+            label={is43?"OPCF 43 Bill of Sale":"OPCF "+entry.code+" signed endorsement"}/>
         </div>;
       })}
     </div>

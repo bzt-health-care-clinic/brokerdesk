@@ -20,6 +20,34 @@ export function openDatabase(path) {
       parse_status TEXT NOT NULL, validation_status TEXT NOT NULL, record_json TEXT NOT NULL,
       uploaded_at TEXT NOT NULL, updated_at TEXT NOT NULL, replaced_by TEXT, deleted_at TEXT
     );
+    -- F3B2A internal snapshots and observations. Never business evidence.
+    CREATE TABLE IF NOT EXISTS server_document_versions (
+      id TEXT PRIMARY KEY NOT NULL,
+      document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+      sha256 TEXT NOT NULL CHECK(length(sha256)=64),
+      byte_length INTEGER NOT NULL CHECK(byte_length>0 AND byte_length<=52428800),
+      mime_type TEXT NOT NULL,
+      content BLOB NOT NULL CHECK(length(content)=byte_length),
+      created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS server_source_observations (
+      id TEXT PRIMARY KEY NOT NULL,
+      version_id TEXT NOT NULL REFERENCES server_document_versions(id) ON DELETE CASCADE,
+      result_json TEXT NOT NULL CHECK(json_valid(result_json)),
+      business_evidence_eligible INTEGER NOT NULL DEFAULT 0 CHECK(business_evidence_eligible=0),
+      execution_authorized INTEGER NOT NULL DEFAULT 0 CHECK(execution_authorized=0),
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_server_versions_document ON server_document_versions(document_id);
+    CREATE INDEX IF NOT EXISTS idx_server_observations_page ON server_source_observations(version_id,created_at,id);
+    CREATE TRIGGER IF NOT EXISTS immutable_server_document_version
+      BEFORE UPDATE ON server_document_versions BEGIN
+        SELECT RAISE(ABORT, 'Server document versions are immutable');
+      END;
+    CREATE TRIGGER IF NOT EXISTS immutable_server_source_observation
+      BEFORE UPDATE ON server_source_observations BEGIN
+        SELECT RAISE(ABORT, 'Server source observations are immutable');
+      END;
     CREATE TABLE IF NOT EXISTS notes (
       id TEXT PRIMARY KEY, case_id TEXT NOT NULL REFERENCES cases(id) ON DELETE CASCADE,
       note_type TEXT NOT NULL, text TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
@@ -54,6 +82,24 @@ export function openDatabase(path) {
       revision INTEGER NOT NULL, system TEXT NOT NULL CHECK(system IN ('new-business','policy-change')),
       broker_id TEXT NOT NULL, broker_name TEXT NOT NULL, submitted_at TEXT NOT NULL,
       imported_at TEXT NOT NULL, manifest_json TEXT NOT NULL, original_filename TEXT NOT NULL
+    );
+    -- Recovery bookkeeping only; imported_packages remains the success authority.
+    -- complete means bookkeeping finalized, never independently proves import success.
+    -- Future completion must be atomic with the matching imported_packages record.
+    CREATE TABLE IF NOT EXISTS import_recovery (
+      package_id TEXT PRIMARY KEY NOT NULL,
+      manifest_sha256 TEXT NOT NULL,
+      reserved_case_id TEXT NOT NULL UNIQUE,
+      import_status TEXT NOT NULL CHECK(import_status IN ('pending','complete')),
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    -- Persistent ownership, not a lease. Never cleared on startup or by age/PID.
+    CREATE TABLE IF NOT EXISTS package_operation_locks (
+      package_id TEXT PRIMARY KEY NOT NULL,
+      owner_token TEXT NOT NULL UNIQUE,
+      operation TEXT NOT NULL CHECK(operation IN ('IMPORT','RETRY','DISCARD')),
+      acquired_at TEXT NOT NULL
     );
     CREATE TABLE IF NOT EXISTS inbox_tasks (
       package_id TEXT PRIMARY KEY REFERENCES imported_packages(package_id) ON DELETE CASCADE,
@@ -109,7 +155,12 @@ export function audit(db, action, { caseId = null, documentId = null, details = 
 // modified while the app was closed would silently become the new "trusted" baseline.
 // A persisted baseline makes later modifications detectable (package-analysis
 // invalidates parsed data when the current hash differs from the stored baseline).
-// Rows whose file is missing are skipped; they keep the in-memory fallback on read.
+// Missing files and legacy rows with saved extraction are left unchanged.
+export function hasLegacyExtraction(record) {
+  return Boolean(record?.raw || record?.parsed || record?.parsedSources?.length || record?.packagePages?.length ||
+    record?.state === "PARSED" || record?.validation?.validationStatus === "COMPLETE");
+}
+
 export function migrateSourceHashBaselines(db, baseDir) {
   const documentsDir = resolve(baseDir, "documents");
   const rows = db.prepare(
@@ -126,7 +177,9 @@ export function migrateSourceHashBaselines(db, baseDir) {
       if (!existsSync(absolute)) continue;
       let record;
       try { record = JSON.parse(row.record_json); } catch { continue; }
-      if (record.sourceHash) continue;
+      // A new physical hash can't prove the provenance of old extracted text.
+      // Leave those rows intact for review; only backfill never-extracted files.
+      if (record.sourceHash || hasLegacyExtraction(record)) continue;
       record.sourceHash = createHash("sha256").update(readFileSync(absolute)).digest("hex");
       stmt.run(JSON.stringify(record), new Date().toISOString(), row.id);
       updated += 1;

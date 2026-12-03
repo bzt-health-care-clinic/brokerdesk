@@ -35,11 +35,11 @@ function blank(){
 const section=(id,type)=>({id:id+"SEC",physicalFileId:id,documentType:type,title:"Synthetic",
   presenceStatus:"FOUND",parseStatus:"PARSED",validationStatus:"VALID",
   classificationSource:"MANUAL",startPage:1,endPage:1});
-function addDoc(item,type,id){
+function addDoc(item,type,id,vehicle){
   const bytes=Buffer.from("Synthetic placeholder: "+id);
   return repo.saveDocument(item.case_id,{id,fileName:id+".pdf",mimeType:"application/pdf",
     documentType:type,classification:{documentType:type,confidence:1,reason:"synthetic"},
-    state:"PARSED",logicalDocuments:[section(id,type)]},bytes,id+".pdf");
+    state:"PARSED",logicalDocuments:[{...section(id,type),...(vehicle?{subjectType:"VEHICLE",subjectId:vehicle}:{})}]},bytes,id+".pdf");
 }
 const proof=(purpose,code,subjectKey,id,signaturePage,signerName)=>({
   action:"verify",confirmed:true,purpose,code,subjectKey,documentId:id,
@@ -54,7 +54,7 @@ try{
   }];
   repo.upsertCase({case:endorsement},"CREATE_CASE");
   assert(checkOpcfSupport(endorsement,[]).some(x=>x.code==="INTAKE_OPCF43_PROOF"));
-  addDoc(endorsement,"BILL_OF_SALE","BILL_V1");
+  addDoc(endorsement,"BILL_OF_SALE","BILL_V1","V-1");
   repo.saveIntakeProof(endorsement.case_id,proof("OPCF43","43","V-1","BILL_V1"));
   assert(checkOpcfSupport(repo.getCase(endorsement.case_id),repo.listDocuments(endorsement.case_id))
     .some(x=>x.code==="INTAKE_OPCF43_PROOF"&&x.vehicle_id==="V-2"));
@@ -63,7 +63,9 @@ try{
     proof("OPCF43","43","V-2","BILL_V1")),/cannot prove/);
   assert.throws(()=>repo.saveIntakeProof(endorsement.case_id,
     proof("OPCF43","43","V-2","MISSING")),/hashed and classified/);
-  repo.saveIntakeProof(endorsement.case_id,proof("OPCF43","43","V-2","LEASE_V2"));
+  assert.throws(()=>repo.saveIntakeProof(endorsement.case_id,proof("OPCF43","43","V-2","LEASE_V2")),/classified/);
+  addDoc(endorsement,"BILL_OF_SALE","BILL_V2","V-2");
+  repo.saveIntakeProof(endorsement.case_id,proof("OPCF43","43","V-2","BILL_V2"));
   assert(!checkOpcfSupport(repo.getCase(endorsement.case_id),repo.listDocuments(endorsement.case_id)).length);
   const signedCodes=["28A","49","19","13C"];
   const modified=repo.getCase(endorsement.case_id);
@@ -96,15 +98,15 @@ try{
   repo.upsertCase({case:policyLevel},"CREATE_CASE");
   assert(checkOpcfSupport(repo.getCase(policyLevel.case_id),[]).some(x=>
     x.code==="INTAKE_OPCF43_VEHICLE_UNCONFIRMED"));
-  addDoc(policyLevel,"BILL_OF_SALE","POLICY_LEVEL_BILL_V1");
+  addDoc(policyLevel,"BILL_OF_SALE","POLICY_LEVEL_BILL_V1","V-1");
   assert.throws(()=>repo.saveIntakeProof(policyLevel.case_id,
     proof("OPCF43","43","V-1","POLICY_LEVEL_BILL_V1")),/Save the selected OPCF 43 vehicle/);
   const assigned=repo.saveIntakeOpcf43Target(policyLevel.case_id,{vehicleKey:"v-2",verified:true});
   assert.equal(assigned.intake_opcf43_vehicle_target.vehicle_key,"V-2");
   assert(checkOpcfSupport(assigned,repo.listDocuments(policyLevel.case_id)).some(x=>
     x.code==="INTAKE_OPCF43_PROOF"&&x.vehicle_id==="V-2"));
-  repo.saveIntakeProof(policyLevel.case_id,
-    proof("OPCF43","43","V-1","POLICY_LEVEL_BILL_V1"));
+  assert.throws(()=>repo.saveIntakeProof(policyLevel.case_id,
+    proof("OPCF43","43","V-1","POLICY_LEVEL_BILL_V1")),/must match the saved target vehicle/);
   assert(checkOpcfSupport(repo.getCase(policyLevel.case_id),repo.listDocuments(policyLevel.case_id))
     .some(x=>x.code==="INTAKE_OPCF43_PROOF"&&x.vehicle_id==="V-2"));
   // Autosave may not forge or switch the server-owned OPCF 43 vehicle assignment.
@@ -113,9 +115,9 @@ try{
     ...prior.intake_opcf43_vehicle_target,vehicle_key:"V-1"
   }}});
   assert.equal(repo.getCase(policyLevel.case_id).intake_opcf43_vehicle_target.vehicle_key,"V-2");
-  addDoc(policyLevel,"LEASE_DOCUMENT","POLICY_LEVEL_LEASE_V2");
+  addDoc(policyLevel,"BILL_OF_SALE","POLICY_LEVEL_BILL_V2","V-2");
   repo.saveIntakeProof(policyLevel.case_id,
-    proof("OPCF43","43","V-2","POLICY_LEVEL_LEASE_V2"));
+    proof("OPCF43","43","V-2","POLICY_LEVEL_BILL_V2"));
   assert(!checkOpcfSupport(repo.getCase(policyLevel.case_id),repo.listDocuments(policyLevel.case_id))
     .some(x=>x.code.startsWith("INTAKE_OPCF43_")));
   const previous=repo.getCase(policyLevel.case_id);

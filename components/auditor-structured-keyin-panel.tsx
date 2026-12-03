@@ -27,14 +27,14 @@ export function AuditorStructuredKeyinPanel({ review }: { review: ReviewedKeyinR
   }
 
   return (
-    <div className="auditor-worksheet" aria-label="Broker-confirmed structured Auditor key-in worksheet">
+    <div className="auditor-worksheet" aria-label="Broker-reviewed Key-in snapshot (history)">
       <header className="auditor-worksheet-head">
         <div>
           <p className="eyebrow">Auditor · Broker-confirmed Key-in</p>
-          <h2>Ready-to-use Key-in Data</h2>
+          <h2>Broker-reviewed Key-in snapshot (history)</h2>
           <p>
-            Broker {review.brokerId} confirmed this snapshot. Values are grouped for
-            insurer Key-in; no second field-by-field confirmation is required.
+            Broker {review.brokerId} confirmed this historical snapshot. Values are grouped for
+            reference and copying. Current local preflight is separate; this history does not establish local verification or current readiness.
           </p>
           <small>
             Confirmed {review.finalizedAt?.slice(0, 16)} · Package {review.packageId}
@@ -136,7 +136,7 @@ export function AuditorStructuredKeyinPanel({ review }: { review: ReviewedKeyinR
         </section>
       ))}
       <p className="auditor-worksheet-disclaimer">
-        Broker-confirmed submission snapshot. This presentation does not alter
+        Broker-reviewed submission history. This presentation does not alter
         the source documents, reviewed values, or evidence. It is not an independent
         assessment of the original documents.
       </p>

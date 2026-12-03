@@ -77,6 +77,16 @@ const supportId = (source: ParsedSource) => JSON.stringify([source.documentId, s
 const same = (a: unknown, b: unknown) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
 const nonempty = (v: unknown) => v !== undefined && v !== null && v !== "";
 
+/** Require a complete civic address before grouping a secondary Ontario risk. */
+function mortgageRiskKey(value: string) {
+  // Preserve hyphens, slashes and unit markers: A-1 is not A 1.
+  const normalized = value.normalize("NFC").toUpperCase()
+    .replace(/\bROAD\b/g,"RD").replace(/\bSTREET\b/g,"ST").replace(/\bAVENUE\b/g,"AVE")
+    .replace(/\bSUITE\b|\bAPT\b|#/g," UNIT ").replace(/,/g," ")
+    .replace(/\s+/g," ").trim().replace(/\b([A-Z]\d[A-Z]) (\d[A-Z]\d)$/, "$1$2");
+  return /^\d+[A-Z]*(?:-\d+[A-Z]*)? \S+ .+ ON [A-Z]\d[A-Z]\d[A-Z]\d$/u.test(normalized) ? normalized : "";
+}
+
 function association(data: InsuranceCase, source: ParsedSource, field: string) {
   if (source.claimRecordId && field.startsWith("claim.")) return { type: "CLAIM", lob: "AUTO", id: source.claimRecordId, primary: !data.case_type.includes("home") };
   const type = source.entityId && ["DRIVER","VEHICLE","PROPERTY"].includes(source.subjectType ?? "") ? source.subjectType! : driverFields.has(field) ? "DRIVER" : vehicleFields.has(field) ? "VEHICLE" : ["propertyInsuredSince", "continuouslyInsuredSince", "occupiedSince", "riskAddress", "numberOfMortgages", "mortgagee", "mortgageeAddress", "natureOfInterest", "lossPayee", "policyType","occupancy","structure","construction","exteriorFinish","yearBuilt","families","units","livingArea","bedrooms","bathrooms","garage","roof","plumbing","electrical","heating","smokeFree","swimmingPool","dogExposure","rental","airbnb","vacant","businessUse"].includes(field) ? "PROPERTY" : "POLICY";
@@ -85,13 +95,26 @@ function association(data: InsuranceCase, source: ParsedSource, field: string) {
   if (type === "PROPERTY" && source.entityId) {
     const actual=normalizeAddress(String(source.data.riskAddress??""));
     const expected=normalizeAddress(data.habitational_risk?.risk_address??"");
-    const match=Boolean(actual&&expected&&actual===expected);
+    const actualKey = field === "numberOfMortgages" ? mortgageRiskKey(String(source.data.riskAddress ?? "")) : "";
+    const expectedKey = field === "numberOfMortgages" ? mortgageRiskKey(data.habitational_risk?.risk_address ?? "") : "";
+    const needsCompleteRisk = field === "numberOfMortgages" && ["new_home","new_condo","new_tenant"].includes(data.case_type);
+    const match = needsCompleteRisk ? Boolean(actualKey && actualKey===expectedKey) : Boolean(actual && actual===expected);
     return {type,lob,id:match?data.habitational_risk?.id:undefined,primary:match&&lob===primaryLob};
   }
   if (type === "POLICY" || type === "PROPERTY") return { type, lob, id: type === "POLICY" ? data.policy.id! : data.habitational_risk?.id, primary: lob === primaryLob };
   const entities = type === "DRIVER" ? data.drivers : data.vehicles;
   const manual = source.subjectId && source.subjectType === type ? entities.filter(e => e.id === source.subjectId) : [];
-  if (manual.length === 1) return { type, lob, id: manual[0].id, primary: lob === primaryLob };
+  if (manual.length === 1) {
+    if (type === "VEHICLE" && source.documentType === "OWNERSHIP") {
+      const target = manual[0] as InsuranceCase["vehicles"][number];
+      const observed = normalizeVin(String(source.data.vin ?? ""));
+      if (!/^[A-HJ-NPR-Z0-9]{17}$/.test(observed) || normalizeVin(target.vin) !== observed ||
+          data.vehicles.filter(vehicle => normalizeVin(vehicle.vin) === observed).length !== 1) {
+        return { type, lob, id: undefined, primary: false };
+      }
+    }
+    return { type, lob, id: manual[0].id, primary: lob === primaryLob };
+  }
   // An invalid explicit association must not silently fall back to a different subject.
   if (source.subjectId) return { type, lob, id: undefined, primary: false };
   const identifier = type === "DRIVER" ? comparison(source.data.licenceNumber).replace(/[ -]/g, "") : normalizeVin(String(source.data.vin ?? ""));
@@ -137,6 +160,17 @@ export function reconcileDocumentsIntoCase(current: InsuranceCase, records: Uplo
   for (const subject of [...next.drivers, ...next.vehicles]) subject.id ??= crypto.randomUUID();
   if (next.habitational_risk) next.habitational_risk.id ??= crypto.randomUUID();
   const sources = records.flatMap(activeParsedSources);
+  const propertyAddresses = new Map<string, Set<string>>();
+  for (const source of sources) {
+    if (source.subjectType !== "PROPERTY" || !source.entityId ||
+        !["HAB_QUOTE", "HAB_APPLICATION"].includes(source.documentType)) continue;
+    const address = mortgageRiskKey(String(source.data.riskAddress ?? ""));
+    if (!address) continue;
+    const key = source.documentId + ":" + source.documentType;
+    const addresses = propertyAddresses.get(key) ?? new Set<string>();
+    addresses.add(address);
+    propertyAddresses.set(key, addresses);
+  }
   const claimSources: ParsedSource[] = [];
   const activeClaimIds = new Set<string>();
   for (const source of sources.filter(s => s.documentType === "DASH")) claimRows(source).forEach((row, index) => {
@@ -157,14 +191,38 @@ export function reconcileDocumentsIntoCase(current: InsuranceCase, records: Uplo
     const entries = Object.entries(claim).filter(([key, value]) => key !== "id" && value !== undefined);
     claimSources.push({ ...source, claimRecordId: claim.id, data: Object.fromEntries(entries.map(([key, value]) => [`claim.${key}`, value])), fieldEvidence: Object.fromEntries(entries.map(([key]) => [`claim.${key}`, claim.source!.evidence])) });
   });
-  type Bucket = { field: string; scope: ReturnType<typeof association>; entries: { source: ParsedSource; key: string }[] };
+  type Bucket = { field: string; comparisonRiskAddress?: string; scope: ReturnType<typeof association>; entries: { source: ParsedSource; key: string }[] };
   const buckets = new Map<string, Bucket>();
+  const secondaryMortgageRisk = (source: ParsedSource) => {
+    const address = typeof source.data.riskAddress === "string" ? source.data.riskAddress : "";
+    return source.subjectType === "PROPERTY" && source.entityId &&
+      ["new_home", "new_condo", "new_tenant"].includes(next.case_type) &&
+      ["HAB_QUOTE", "HAB_APPLICATION"].includes(source.documentType) &&
+      !association(next, source, "numberOfMortgages").id
+      ? { address, key: mortgageRiskKey(address) } : undefined;
+  };
+  for (const source of sources) {
+    const risk = secondaryMortgageRisk(source);
+    if (!risk?.key) continue;
+    const id = `HAB:MORTGAGE-RISK:${risk.key}`;
+    if (!buckets.has(id)) buckets.set(id, { field: "numberOfMortgages", comparisonRiskAddress: risk.address,
+      scope: association(next, source, "numberOfMortgages"), entries: [] });
+  }
   for (const source of [...sources, ...claimSources]) for (const key of Object.keys(source.data)) {
     if (source.documentType === "DASH" && (key === "claims" || key === "claimsJson")) continue;
     const field = canonicalFieldKey(key);
     if (!nonempty(source.data[key])) continue;
-    const scope = association(next, source, field);
-    const identity = !scope.id ? `UNASSIGNED:${source.documentId}:${source.logicalDocumentId ?? "file"}:${source.entityId ?? "scalar"}:${field}` : scope.type === "POLICY" && scope.primary ? field : `${scope.lob}:${scope.type}:${scope.id}:${field}`;
+    // A multi-property form's scalar address repeats its first location. The
+    // property entities below retain the actual addresses and physical pages.
+    const addresses = propertyAddresses.get(source.documentId + ":" + source.documentType);
+    if (!source.entityId && field === "riskAddress" && addresses && addresses.size > 1 &&
+        addresses.has(mortgageRiskKey(String(source.data[key])))) continue;
+    const unscopedLender = !source.entityId && addresses && addresses.size > 1 &&
+      ["mortgagee", "mortgageeAddress", "natureOfInterest", "lossPayee"].includes(field);
+    const scope: Bucket["scope"] = unscopedLender ? { type: "PROPERTY", lob: "HAB", id: undefined, primary: false }
+      : association(next, source, field);
+    const riskKey = field === "numberOfMortgages" ? secondaryMortgageRisk(source)?.key : undefined;
+    const identity = riskKey ? `HAB:MORTGAGE-RISK:${riskKey}` : !scope.id ? `UNASSIGNED:${source.documentId}:${source.logicalDocumentId ?? "file"}:${source.entityId ?? "scalar"}:${field}` : scope.type === "POLICY" && scope.primary ? field : `${scope.lob}:${scope.type}:${scope.id}:${field}`;
     const bucket = buckets.get(identity) ?? { field, scope, entries: [] };
     bucket.entries.push({ source, key }); buckets.set(identity, bucket);
   }
@@ -174,20 +232,27 @@ export function reconcileDocumentsIntoCase(current: InsuranceCase, records: Uplo
   for (const identity of allKeys) {
     const old = previous.get(identity);
     const bucket = buckets.get(identity);
+    if (!bucket && old?.comparisonRiskAddress) continue; // No active evidence for this diagnostic.
     const field = bucket?.field ?? old?.canonicalField ?? canonicalFieldKey(identity);
     const entries = bucket?.entries ?? [];
     const values = entries.map(({ source, key }) => ({ source: sourceName(source.documentType), value: source.corrections?.[key]?.originalExtractedValue ?? source.data[key], correctedValue: source.corrections?.[key]?.correctedValue, documentId: source.documentId, logicalDocumentId: source.logicalDocumentId, sourceRevision: source.sourceRevision, entityId: source.entityId, originalKey: key, confidence: source.confidence, evidence: source.fieldEvidence[key] }));
     const effective = entries.map(({ source, key }) => source.corrections?.[key]?.correctedValue ?? source.data[key]);
     const unique = new Set(effective.map(comparison));
     const hasCorrection = entries.some(({ source, key }) => source.corrections?.[key]);
-    const manual = old?.status === "resolved" || Boolean(old?.resolved_by_user);
+    const manual = !bucket?.comparisonRiskAddress && (old?.status === "resolved" || Boolean(old?.resolved_by_user));
     const unconfirmedOcr = !manual && !hasCorrection && entries.some(({source,key})=>
-      source.fieldEvidence?.[key]?.some(e=>e.provider === "ocr_space" || e.provider === "paddle_ocr"));
+      source.fieldEvidence?.[key]?.some(e => e.provider === "ocr_space" || e.provider === "paddle_ocr" || (e.provider === "local_tesseract" || e.provider === "rapidocr_onnx")));
     const changed = Boolean(old && !same(old.values, values));
-    const resolved = manual ? old!.resolved_value : unique.size === 1 ? effective[0] : null;
+    const mortgageSourceTypes = field === "numberOfMortgages" &&
+      ["new_home","new_condo","new_tenant"].includes(next.case_type)
+      ? new Set(entries.filter(({source})=>source.entityId && source.subjectType==="PROPERTY" &&
+          typeof source.data.riskAddress==="string").map(({source})=>source.documentType)) : undefined;
+    const mortgageNeedsPair = Boolean(mortgageSourceTypes &&
+      (!mortgageSourceTypes.has("HAB_QUOTE") || !mortgageSourceTypes.has("HAB_APPLICATION")));
+    const resolved = manual ? old!.resolved_value : !mortgageNeedsPair && unique.size === 1 ? effective[0] : null;
     const item: FieldSource = {
       ...old, field: identity, canonicalField: field, subjectType: bucket?.scope.type ?? old?.subjectType, subjectId: bucket?.scope.id ?? old?.subjectId, lineOfBusiness: bucket?.scope.lob ?? old?.lineOfBusiness,
-      values, resolved_value: resolved, status: manual || hasCorrection && unique.size === 1 ? "resolved" : unique.size > 1 ? "conflict" : values.length ? "matched" : "missing",
+      comparisonRiskAddress: bucket?.comparisonRiskAddress, values, resolved_value: bucket?.comparisonRiskAddress ? null : resolved, status: manual || hasCorrection && unique.size === 1 ? "resolved" : unique.size > 1 ? "conflict" : values.length && !mortgageNeedsPair ? "matched" : "missing",
       associationReview: Boolean(bucket && (!bucket.scope.id || !bucket.scope.primary)),
       evidenceReview: Boolean(unconfirmedOcr || old?.evidenceReview || manual && changed || old && !old.canonicalField && (driverFields.has(field) || vehicleFields.has(field))),
       withdrawnValues: changed ? [...(old?.withdrawnValues ?? []), ...old!.values.filter(v => !values.some(n => same(n, v)))] : old?.withdrawnValues,
@@ -228,11 +293,11 @@ export function reconcileDocumentsIntoCase(current: InsuranceCase, records: Uplo
       if (bucket.scope.type === "DRIVER" && driverPaths[field]) paths.push(["drivers", bucket.scope.id, driverPaths[field]]);
       if (bucket.scope.type === "VEHICLE") {
         const ownership = entries.some(e => e.source.documentType === "OWNERSHIP");
-        if (ownership && ownershipPaths[field]) {
+        if (ownership && ownershipPaths[field] && !unconfirmedOcr) {
           const vehicle = next.vehicles.find(v => v.id === bucket.scope.id)!;
           vehicle.ownership ??= { received: true, registered_owner: "", address: "", year: null, make: "", model: "", vin: "", leased: null, lessor: null, lienholder: null };
           paths.push(["vehicles", bucket.scope.id, "ownership", ownershipPaths[field]]);
-        } else if (vehiclePaths[field]) paths.push(["vehicles", bucket.scope.id, vehiclePaths[field]]);
+        } else if (!ownership && vehiclePaths[field]) paths.push(["vehicles", bucket.scope.id, vehiclePaths[field]]);
       }
       if (field === "premium") {
         if (entries.some(e => /QUOTE$/.test(e.source.documentType))) paths.push(["premium", "quoted_annual"]);
@@ -269,7 +334,7 @@ export function reconcileDocumentsIntoCase(current: InsuranceCase, records: Uplo
     return false;
   });
   flagPossibleDuplicateClaims(next.claims);
-  for (const vehicle of next.vehicles) if (vehicle.ownership) vehicle.ownership.received = fields.some(f => f.subjectId === vehicle.id && f.values.some(v => v.source === "ownership"));
+  for (const vehicle of next.vehicles) if (vehicle.ownership) vehicle.ownership.received = fields.some(f => f.subjectId === vehicle.id && f.values.some(v => v.source === "ownership" && (f.status === "resolved" || !v.evidence?.some(e => (e.provider === "local_tesseract" || e.provider === "rapidocr_onnx")))));
   const apps = sources.filter(source => source.documentType === "CTSAC_MEMBERSHIP_APPLICATION");
   const ctsac = apps.length === 1 ? apps[0] : undefined;
   const degrees = sources.filter(source => source.documentType === "DIPLOMA" || source.documentType === "DEGREE_CERTIFICATE");

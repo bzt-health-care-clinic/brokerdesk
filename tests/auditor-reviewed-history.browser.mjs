@@ -1,0 +1,97 @@
+// Presentation-only regression: synthetic imported history and the ordinary current worksheet.
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { mkdtempSync, realpathSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve, dirname } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { build } from 'esbuild';
+const { chromium } = await import(pathToFileURL(process.argv[2]));
+const root = realpathSync(mkdtempSync(join(tmpdir(), 'brokerdesk-history-label-')));
+let browser;
+const requests = [], checks = [];
+const server = createServer((req, res) => {
+  requests.push(req.url);
+  if (req.url === '/bundle.js') {
+    res.setHeader('Content-Type', 'text/javascript');
+    res.end(readFileSync(join(root, 'bundle.js')));
+  } else res.end('<div id="root"></div><script type="module" src="/bundle.js"></script>');
+});
+const check = text => { checks.push(text); console.log('PASS ' + text); };
+try {
+  const entry = join(root, 'entry.tsx');
+  writeFileSync(entry, `
+import React, {useState} from 'react';
+import {createRoot} from 'react-dom/client';
+import {AuditorWorksheetPanel} from ${JSON.stringify(resolve('components/auditor-worksheet-panel.tsx'))};
+import {createBlankAutoCase} from ${JSON.stringify(resolve('lib/case-factories.ts'))};
+import {buildStructuredAuditorSheet, structuredSheetText} from ${JSON.stringify(resolve('lib/auditor-structured-sheet.mjs'))};
+const sheet={sourceCaseId:'SYNTHETIC',sourceReviewHash:'synthetic-hash',brokerReview:'BROKER_CONFIRMED',sections:[{id:'policy',title:'Policy',rows:[{id:'policy.company',label:'Insurance company',value:'HISTORICAL-CARRIER',originalValue:'HISTORICAL-CARRIER',source:'Broker confirmed entry',evidencePresent:false},{id:'policy.number',label:'Policy #',value:'SYNTHETIC-POLICY',originalValue:'SYNTHETIC-POLICY',source:'Broker confirmed entry',evidencePresent:false}]}]};
+const review={packageId:'SYNTHETIC-PACKAGE',brokerId:'SYNTHETIC-BROKER',finalizedAt:'2026-11-30T17:00:00Z',reviewedHash:'synthetic-hash',sheet};
+window.calls=[];window.copies=[];window.expectedCopy=structuredSheetText(buildStructuredAuditorSheet(sheet));
+window.fetch=async (url, options)=>{window.calls.push({url:String(url),method:options?.method??'GET'});if(!String(url).endsWith('/cases/SYNTHETIC/reviewed-keyin'))throw Error('Unexpected request');return new Response(JSON.stringify(review),{headers:{'Content-Type':'application/json'}});};
+Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>{window.copies.push(text);}},configurable:true});
+function Harness(){const [current,setCurrent]=useState(false);window.showCurrent=()=>setCurrent(true);const data=createBlankAutoCase();data.case_id='SYNTHETIC';data.policy.company='CURRENT-CARRIER';data.policy.policy_number='';window.currentCase=data;if(!current)data.submission_origin={package_id:'SYNTHETIC-PACKAGE'};return <AuditorWorksheetPanel data={data} records={[]}/>;}
+createRoot(document.getElementById('root')).render(<Harness/>);
+`);
+  // File-open URL construction is outside this presentation test; fail if exercised.
+  const repositoryStub = { name: 'unused-file-open', setup(build) {
+    build.onResolve({filter: /^@\/lib\/local-repositories$/}, () => ({path: 'repository', namespace: 'presentation-test'}));
+    build.onLoad({filter: /.*/, namespace: 'presentation-test'}, () => ({contents: 'export const localRepositories={documents:{openUrl(){throw Error("File opening is outside this presentation test")}}};', loader: 'js'}));
+  }};
+  await build({ plugins: [repositoryStub], entryPoints: [entry], outfile: join(root, 'bundle.js'), absWorkingDir: process.cwd(), bundle: true, format: 'esm', platform: 'browser', jsx: 'automatic', nodePaths: [resolve('node_modules')], tsconfig: resolve('tsconfig.json'), define: { 'process.env': '{}', 'process.env.NEXT_PUBLIC_BROKERDESK_MODE': '"auditor"' } });
+  await new Promise(done => server.listen(0, '127.0.0.1', done));
+  browser = await chromium.launch({ channel: 'chrome', headless: true });
+  const page = await browser.newPage(), errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.goto('http://127.0.0.1:' + server.address().port);
+  await page.getByRole('heading', { name: 'Broker-reviewed Key-in snapshot (history)', exact: true }).waitFor({timeout:8000}).catch(async error => { console.log(JSON.stringify({errors,body:await page.locator('body').innerText(),calls:await page.evaluate(()=>window.calls)})); throw error; });
+  let text = await page.locator('body').innerText();
+  assert(!text.includes('Ready-to-use'));
+  assert(text.includes('Current local preflight is separate'));
+  assert(text.includes('does not establish local verification or current readiness'));
+  assert(text.includes('SYNTHETIC-BROKER') && text.includes('SYNTHETIC-PACKAGE'));
+  check('imported snapshot is explicitly history with separate local preflight, not live readiness');
+  await page.getByRole('button', { name: 'Copy all', exact: true }).click();
+  await page.getByRole('button', { name: 'Copied', exact: true }).waitFor();
+  assert.equal(await page.evaluate(() => window.copies[0]), await page.evaluate(() => window.expectedCopy));
+  assert(text.includes('SYNTHETIC-POLICY'));
+  assert((await page.evaluate(() => window.copies[0])).includes('HISTORICAL-CARRIER'));
+  assert(!(await page.evaluate(() => window.copies[0])).includes('CURRENT-CARRIER'));
+  await page.getByRole('button', {name:'Copy Policy #',exact:true}).click();
+  assert.equal(await page.evaluate(() => window.copies.at(-1)), 'SYNTHETIC-POLICY');
+  check('historical individual and bulk copy retain historical values rather than different or blank current fields');
+  await page.evaluate(() => window.showCurrent());
+  await page.getByRole('heading', { name: 'New Auto \u2014 Key-in data', exact: true }).waitFor({timeout:5000}).catch(async error => { console.log(JSON.stringify({errors,body:await page.locator('body').innerText()})); throw error; });
+  text = await page.locator('body').innerText();
+  assert(!text.includes('Broker-reviewed Key-in snapshot (history)'));
+  assert(text.includes('no value is assumed verified merely because OCR found it'));
+  await page.getByRole('button', { name: 'Copy key-in worksheet', exact: true }).waitFor();
+  const policyRow=page.locator('article.auditor-worksheet-row').filter({has:page.locator('strong', {hasText:/^Policy #$/})});
+  assert((await policyRow.innerText()).includes('NOT FOUND / CONFIRM'));
+  assert(!text.includes('SYNTHETIC-POLICY') && !text.includes('HISTORICAL-CARRIER'));
+  assert(text.includes('CURRENT-CARRIER'));
+  assert.equal(await page.getByRole('button',{name:/^Copy /}).count(),1,'current worksheet exposes bulk copy only, not individual copy');
+  await page.getByRole('button',{name:'Copy key-in worksheet',exact:true}).click();
+  await page.getByRole('button',{name:'Copied',exact:true}).waitFor();
+  const copied=await page.evaluate(()=>window.copies.at(-1));
+  assert(copied.includes('CURRENT-CARRIER'));
+  assert(!copied.includes('SYNTHETIC-POLICY') && !copied.includes('HISTORICAL-CARRIER'));
+  assert(copied.includes('Policy #') && copied.includes('NOT FOUND / CONFIRM'));
+  assert.equal(await page.evaluate(()=>window.currentCase.status),'new');
+  assert.equal(await page.evaluate(()=>window.currentCase.policy.policy_number),'');
+  check('current bulk copy uses only current values and preserves blank/missing field; no individual control or state write');
+  const calls = await page.evaluate(() => window.calls);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].method, 'GET');
+  assert.deepEqual(errors, []);
+  assert(requests.every(path => ['/', '/bundle.js', '/favicon.ico'].includes(path)));
+  check('render and copy issue no save, preflight or Ready/Keyed transitions');
+  console.log(JSON.stringify({ checks: checks.length, fail: 0, errors, calls }));
+} finally {
+  await browser?.close();
+  if (server.listening) await new Promise(done => server.close(done));
+  assert.equal(dirname(root), realpathSync(tmpdir()));
+  assert(root.split(/[\\/]/).at(-1).startsWith('brokerdesk-history-label-'));
+  rmSync(root, { recursive: true, force: true });
+}

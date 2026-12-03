@@ -1,5 +1,9 @@
 "use client";
 
+import {KeyInDatePanel} from "@/components/keyin-date-panel";
+import {opcf43UsedVehicleStops} from "@/lib/intake-support-evidence";
+import {reviewKeyInDates} from "@/lib/keyin-date-review";
+
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, Archive, CheckCircle2, ChevronDown, CircleAlert, Clipboard, FileCheck2, FileJson, FileWarning, FolderOpen, HardDrive, LoaderCircle, Plus, Search, Settings, ShieldCheck, Trash2, Upload, XCircle } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -29,10 +33,10 @@ import { evaluateGroupDiscount, runPhase3Rules } from "@/lib/phase3-rules";
 import { CaseSummary, localRepositories, StorageStats } from "@/lib/local-repositories";
 import { validationHasStarted } from "@/lib/validation-workflow";
 import { openDocumentPicker } from "@/lib/file-picker";
-import { completionActionLabel, markCaseComplete, markCaseIncomplete } from "@/lib/case-completion";
+import { keyInCompletionBlockers, completionActionLabel, markCaseComplete, markCaseIncomplete } from "@/lib/case-completion";
 import { applySignedEvidenceWithdrawn, applySignedUnverified, applySignedVerified, isLegacyChecklistSignedId, isSignedEvidenceStillValid } from "@/lib/signed-verification";
 import { clampDocumentPanelWidth, DOCUMENT_PANEL_DEFAULT } from "@/lib/panel-width";
-import { createDefaultPolicyChangeState, isPolicyChange, normalizePolicyChangeTransactions, POLICY_CHANGE_TRANSACTIONS, policyChangeCanComplete, transactionSummary } from "@/lib/policy-change";
+import { createDefaultPolicyChangeState, isPolicyChange, normalizePolicyChangeTransactions, POLICY_CHANGE_TRANSACTIONS, transactionSummary } from "@/lib/policy-change";
 import { confirmedNone, knownBoolean, mortgageDisplay, vehicleTenure } from "@/lib/fact-display";
 import { nextCaseAfterRemoval } from "@/lib/case-selection";
 
@@ -51,9 +55,18 @@ function Section({ title, eyebrow, children }: { title: string; eyebrow?: string
   return <section className="data-section">{eyebrow && <p className="eyebrow">{eyebrow}</p>}<h2>{title}</h2>{children}</section>;
 }
 
-function SourceValues({ values }: { values: { source: string; value: unknown }[] }) {
+function SourceValues({ values, showLinks = false }: { values: NonNullable<Alert["sourceValues"]>; showLinks?: boolean }) {
   if (!values?.length) return null;
-  return <div className="source-values">{values.map((item, index) => <div key={`${item.source}-${index}`}><span>{titleCase(item.source)}</span><strong>{typeof item.value === "object" ? JSON.stringify(item.value) : String(item.value ?? "Missing")}</strong></div>)}</div>;
+  return <div className="source-values">{values.map((item, index) => {
+    const page = item.evidence?.[0]?.page;
+    const pageLabel = page && page > 0 ? `, page ${page}` : "";
+    const label = item.source === "hab_quote" ? "Quote" : item.source === "hab_application" ? "Signed application" : titleCase(item.source);
+    return <div key={`${item.source}-${index}`}><span>{showLinks ? label : titleCase(item.source)}</span><div>
+      <strong>{typeof item.value === "object" ? JSON.stringify(item.value) : String(item.value ?? "Missing")}</strong>
+      {showLinks && item.documentId && <a className="qa-source-link" href={localRepositories.documents.openUrl(item.documentId)+(pageLabel ? `#page=${page}` : "")}
+        target="_blank" rel="noreferrer" aria-label={`Open ${label}${pageLabel}`}>{pageLabel ? `Open page ${page}` : "Open source"}</a>}
+    </div></div>;
+  })}</div>;
 }
 
 const brokerMode = process.env.NEXT_PUBLIC_BROKERDESK_MODE === "broker";
@@ -83,6 +96,8 @@ export default function Home() {
   const [storageMessage, setStorageMessage] = useState("");
   const readyRef = useRef(false);
   const loadingCaseRef = useRef(false);
+  const caseOpenSequence = useRef(0);
+  const activeCaseRef = useRef<string | null>(null);
   const skipNextAutosaveRef = useRef(false);
   const skipNextNoteAutosaveRef = useRef(false);
   const creatingCaseRef = useRef(false);
@@ -111,9 +126,12 @@ export default function Home() {
   const validationStarted = validationHasStarted(caseData);
   const documentRisk = useMemo(() => reviewUploadedDocuments(caseData, ingestedDocuments), [caseData, ingestedDocuments]);
   const alerts = useMemo(() => validationHasStarted(caseData) ? [...runRules(caseData, DEFAULT_RULE_CONFIG, claims), ...runPhase3Rules(caseData), ...documentRisk.alerts] : [], [caseData, claims, documentRisk]);
-  const baseStatus = deriveStatus(caseData, alerts);
-  const status = caseData.status === "keyed" || caseData.status === "incomplete" ? caseData.status : !validationStarted ? "new" : caseData.group_discount?.selected && groupReview.validation.status !== "VALIDATED" ? (groupReview.validation.status === "MISSING_DOCUMENTS" ? "missing_documents" : "needs_confirmation") : baseStatus;
-  const manualDecisionCandidates = caseData.field_sources.filter((entry) => entry.values.length > 0);
+  const opcf43Stops = useMemo(()=>opcf43UsedVehicleStops(caseData),[caseData]);
+  const keyInDates = useMemo(()=>reviewKeyInDates(caseData,ingestedDocuments),[caseData,ingestedDocuments]);
+  const baseStatus = deriveStatus(caseData, alerts, keyInDates);
+  const completionBlockers = useMemo(()=>keyInCompletionBlockers(caseData,ingestedDocuments),[caseData,ingestedDocuments]);
+  const status = caseData.status === "keyed" || caseData.status === "incomplete" ? caseData.status : !validationStarted ? "new" : caseData.group_discount?.selected && groupReview.validation.status !== "VALIDATED" ? (groupReview.validation.status === "MISSING_DOCUMENTS" ? "missing_documents" : "needs_confirmation") : baseStatus === "ready_to_key_in" && completionBlockers.length ? "needs_confirmation" : baseStatus;
+  const manualDecisionCandidates = caseData.field_sources.filter((entry) => !entry.comparisonRiskAddress && entry.values.length > 0);
   const activeManualEvidenceField = manualDecisionCandidates.some((entry) => entry.field === manualEvidenceField)
     ? manualEvidenceField : manualDecisionCandidates[0]?.field ?? "";
   const activeAlerts = alerts.filter((item) => !item.resolved);
@@ -166,7 +184,8 @@ export default function Home() {
     return items;
   }
 
-  async function applyLoadedCase(selected: InsuranceCase, records: UploadedDocumentRecord[], notes: Record<string, string>) {
+  async function applyLoadedCase(selected: InsuranceCase, records: UploadedDocumentRecord[], notes: Record<string, string>, sequence: number) {
+    if (sequence !== caseOpenSequence.current) return;
     skipNextAutosaveRef.current = true;
     skipNextNoteAutosaveRef.current = true;
     const staleRecords = records.filter((record) => record.staleExtraction);
@@ -195,22 +214,27 @@ export default function Home() {
         logicalDocumentId: selected.signed_logical_document_id ?? null,
       });
     }
+    if (sequence !== caseOpenSequence.current) return;
+    activeCaseRef.current = hydrated.case_id;
     window.localStorage.setItem("brokerdesk.lastCaseId", hydrated.case_id);
     setCaseData(hydrated); setSelectedCaseId(hydrated.case_id); setJsonText(JSON.stringify(hydrated, null, 2)); setIngestedDocuments(records); setCaseNotes(notes); setNote(notes[noteType] ?? ""); setActiveTab(brokerMode ? "overview" : "worksheet"); previousStatusRef.current = hydrated.status; readyRef.current = true; setSaveState("saved"); requestAnimationFrame(() => centerPanelRef.current?.scrollTo({ top: 0 }));
   }
 
   async function openSavedCase(id: string) {
+    const sequence = ++caseOpenSequence.current;
+    activeCaseRef.current = null;
     loadingCaseRef.current = true;
     skipNextAutosaveRef.current = true;
     skipNextNoteAutosaveRef.current = true;
     setSaveState("loading");
     try {
       const [selected, records, notes] = await Promise.all([localRepositories.cases.get(id), localRepositories.documents.list(id), localRepositories.notes.get(id)]);
-      await applyLoadedCase(selected, records, notes);
-    } finally { loadingCaseRef.current = false; }
+      await applyLoadedCase(selected, records, notes, sequence);
+    } catch { if (sequence === caseOpenSequence.current) { activeCaseRef.current = selectedCaseId; setSaveState("failed"); } }
+    finally { if (sequence === caseOpenSequence.current) loadingCaseRef.current = false; }
   }
 
-  useEffect(() => { void (async () => { try { loadingCaseRef.current = true; const snapshot = await localRepositories.bootstrap.load(window.localStorage.getItem("brokerdesk.lastCaseId")); setSavedCases(snapshot.cases); if (snapshot.selected) await applyLoadedCase(snapshot.selected, snapshot.documents, snapshot.notes); else { readyRef.current = false; setSelectedCaseId(null); setSaveState("saved"); } } catch { setSaveState("failed"); } finally { loadingCaseRef.current = false; } })(); }, []);
+  useEffect(() => { void (async () => { const sequence = ++caseOpenSequence.current; try { loadingCaseRef.current = true; const snapshot = await localRepositories.bootstrap.load(window.localStorage.getItem("brokerdesk.lastCaseId")); if (sequence !== caseOpenSequence.current) return; setSavedCases(snapshot.cases); if (snapshot.selected) await applyLoadedCase(snapshot.selected, snapshot.documents, snapshot.notes, sequence); else { readyRef.current = false; setSelectedCaseId(null); setSaveState("saved"); } } catch { if (sequence === caseOpenSequence.current) setSaveState("failed"); } finally { if (sequence === caseOpenSequence.current) loadingCaseRef.current = false; } })(); }, []);
 
   useEffect(() => { if (!selectedCaseId || !readyRef.current) return; if (skipNextAutosaveRef.current) { skipNextAutosaveRef.current = false; return; } if (loadingCaseRef.current) return; setSaveState("saving"); const timer = window.setTimeout(async () => { try { const persisted = { ...caseData, status }; await localRepositories.cases.save(persisted); if (previousStatusRef.current !== status && status === "ready_to_key_in") await localRepositories.cases.recordAction(caseData.case_id, "MARK_READY"); previousStatusRef.current = status; await refreshCaseList(); setSaveState("saved"); } catch { setSaveState("failed"); } }, 700); return () => window.clearTimeout(timer); }, [caseData, status, selectedCaseId]);
 
@@ -311,22 +335,28 @@ export default function Home() {
     action: string,
     details: Record<string, unknown>,
   ): Promise<boolean> {
+    const sequence = caseOpenSequence.current;
+    const stillActive = () => sequence === caseOpenSequence.current && activeCaseRef.current === next.case_id;
+    if (!stillActive()) return false;
     setSaveState("saving");
     try {
       const persisted = await localRepositories.cases.signedTransition(next, action, details);
+      if (!stillActive()) return true;
       setCaseData(persisted);
       previousStatusRef.current = persisted.status;
       await refreshCaseList().catch(() => undefined);
-      setSaveState("saved");
+      if (stillActive()) setSaveState("saved");
       return true;
     } catch (error) {
       // The server rejects the transaction atomically. Never guess its state
       // from an optimistic checkbox; reload its authoritative record.
       try {
         const actual = await localRepositories.cases.get(next.case_id);
+        if (!stillActive()) return false;
         setCaseData(actual);
         previousStatusRef.current = actual.status;
-      } catch { setCaseData(previous); }
+      } catch { if (stillActive()) setCaseData(previous); }
+      if (!stillActive()) return false;
       setSaveState("failed");
       window.alert(error instanceof Error ? error.message : "Signature verification failed. Please retry.");
       return false;
@@ -334,6 +364,7 @@ export default function Home() {
   }
 
   async function updateIngestedDocuments(records: UploadedDocumentRecord[]) {
+    if (activeCaseRef.current !== caseData.case_id) return;
     setIngestedDocuments(records);
     const removedIds = ingestedDocuments.filter((record) => !records.some((candidate) => candidate.id === record.id)).map((record) => record.id);
     let next = caseData;
@@ -406,20 +437,27 @@ export default function Home() {
   }
 
   async function renameCase() { const label = window.prompt("Case name:", caseData.label); if (!label?.trim()) return; const renamed = await localRepositories.cases.rename(caseData.case_id, label.trim()); setCaseData(renamed); await refreshCaseList(); }
-  function clearSelectedCase() { readyRef.current = false; window.localStorage.removeItem("brokerdesk.lastCaseId"); setSelectedCaseId(null); setIngestedDocuments([]); setCaseNotes({}); setNote(""); setActiveTab("overview"); }
+  function clearSelectedCase() { ++caseOpenSequence.current; activeCaseRef.current = null; readyRef.current = false; window.localStorage.removeItem("brokerdesk.lastCaseId"); setSelectedCaseId(null); setIngestedDocuments([]); setCaseNotes({}); setNote(""); setActiveTab("overview"); }
   async function archiveCase() { if (!window.confirm(`Archive ${caseData.label}?`)) return; const id = caseData.case_id; clearSelectedCase(); await localRepositories.cases.archive(id); const items = await refreshCaseList("", false); const next = nextCaseAfterRemoval(items); if (next) await openSavedCase(next); else setSaveState("saved"); }
   async function deleteCase() { if (!window.confirm(`Permanently delete ${caseData.label} and all locally stored documents? This cannot be undone.`)) return; const id = caseData.case_id; clearSelectedCase(); await localRepositories.cases.delete(id); const items = await refreshCaseList("", false); const next = nextCaseAfterRemoval(items); if (next) await openSavedCase(next); else setSaveState("saved"); }
   async function persistCompletionState(next: InsuranceCase, action: "MARK_COMPLETE" | "MARK_INCOMPLETE") {
     const previous = caseData;
-    setCaseData(next); setSaveState("saving");
+    const sequence = caseOpenSequence.current;
+    const stillActive = () => sequence === caseOpenSequence.current && activeCaseRef.current === next.case_id;
+    if (!stillActive()) return;
+    setSaveState("saving");
     try {
-      await localRepositories.cases.save(next);
-      await localRepositories.cases.recordAction(next.case_id, action, { previousStatus: previous.status, newStatus: next.status });
-      previousStatusRef.current = next.status;
+      const saved = await localRepositories.cases.save(next);
+      await localRepositories.cases.recordAction(next.case_id, action, { previousStatus: previous.status, newStatus: saved.status });
+      if (stillActive()) { setCaseData(saved); previousStatusRef.current = saved.status; setSaveState("saved"); }
       await refreshCaseList();
-      setSaveState("saved");
-    } catch {
-      setCaseData(previous); setSaveState("failed");
+    } catch(error) {
+      const actual = await localRepositories.cases.get(next.case_id).catch(() => null);
+      if (stillActive()) {
+        if (actual) { setCaseData(actual); previousStatusRef.current = actual.status; }
+        setSaveState("failed");
+        window.alert(error instanceof Error ? error.message : "Could not save the completion state.");
+      }
     }
   }
   // "Signed application verified" is a manual broker action only. Verified 2026-10-16:
@@ -463,6 +501,7 @@ export default function Home() {
         documentId: next.signed_document_id ?? null,
         logicalDocumentId: next.signed_logical_document_id ?? null,
         verifiedAt,
+        verificationMethod: "BROKER_MANUAL",
       });
       return;
     }
@@ -471,28 +510,8 @@ export default function Home() {
     if (ok) setSignedDocChoice(undefined);
   }
   async function markComplete() {
-    if (isPolicyChange(caseData) && !policyChangeCanComplete(caseData)) { window.alert("This policy change still has a blocker or pending underwriting approval."); return; }
-    if (!isPolicyChange(caseData)) {
-      // New business has no policyChangeCanComplete gate. deriveStatus treats an
-      // unsigned application and a pending UW referral as blockers outside the alert
-      // system, so the gate must check them independently: a clean High alert list
-      // alone is not enough to mark KEYED. Each check gets its own message.
-      if (!caseData.signed) { window.alert("Application is not signed. Confirm signing before marking complete."); return; }
-      if (caseData.uw_referral_pending) { window.alert("Underwriting referral is still pending. Wait for the UW decision before marking complete."); return; }
-      // A carrier group discount whose selection was never confirmed is only a medium
-      // alert, but completing with an undecided discount would mis-state the premium.
-      // evaluateGroupDiscount returns NOT_CONFIRMED only when the carrier has a group
-      // discount rule, so no extra carrier check is needed. NOT_APPLICABLE and
-      // NOT_SELECTED do not block.
-      if (groupReview.validation.status === "NOT_CONFIRMED") { window.alert("Group discount selection is not confirmed. Confirm whether the group discount is selected before marking complete."); return; }
-      // Block on the same complete rule set the QA panel shows (runRules + runPhase3Rules),
-      // computed unconditionally so the gate holds even before "Start key-in" was pressed.
-      // This covers phase-3 highs such as missing drivers, missing MVR received dates and CTSAC issues.
-      // Medium EVIDENCE_REVIEW alerts must not block, or the normal review workflow would deadlock.
-      const blockers = [...runRules(caseData, DEFAULT_RULE_CONFIG, claims), ...runPhase3Rules(caseData), ...documentRisk.alerts].filter((item) => !item.resolved && item.severity === "high");
-      const pendingReview = ingestedDocuments.some((record) => record.state === "NEEDS_REVIEW");
-      if (blockers.length > 0 || pendingReview) { window.alert("There are unresolved high-severity issues or documents awaiting review. Resolve them before marking complete."); return; }
-    }
+    if (activeCaseRef.current !== caseData.case_id) return;
+    if (completionBlockers.length) { window.alert(completionBlockers.join("\n")); return; }
     await persistCompletionState(markCaseComplete(caseData), "MARK_COMPLETE");
   }
   async function markIncomplete() { await persistCompletionState(markCaseIncomplete(caseData), "MARK_INCOMPLETE"); }
@@ -505,6 +524,8 @@ export default function Home() {
   const newCaseTypeSelector = <div className="type-toggle" aria-label="New case type">
     <button className={selectedNewCaseType === "AUTO" ? "active" : ""} aria-pressed={selectedNewCaseType === "AUTO"} onClick={() => setSelectedNewCaseType("AUTO")}>New Auto</button>
     <button className={selectedNewCaseType === "HAB" ? "active" : ""} aria-pressed={selectedNewCaseType === "HAB"} onClick={() => setSelectedNewCaseType("HAB")}>New HAB</button>
+    <button className={selectedNewCaseType === "CONDO" ? "active" : ""} aria-pressed={selectedNewCaseType === "CONDO"} onClick={() => setSelectedNewCaseType("CONDO")}>New Condo</button>
+    <button className={selectedNewCaseType === "TENANT" ? "active" : ""} aria-pressed={selectedNewCaseType === "TENANT"} onClick={() => setSelectedNewCaseType("TENANT")}>New Tenant</button>
     <button className={selectedNewCaseType === "POLICY_CHANGE" ? "active" : ""} aria-pressed={selectedNewCaseType === "POLICY_CHANGE"} onClick={() => setSelectedNewCaseType("POLICY_CHANGE")}>Policy Change</button>
     <button className={selectedNewCaseType === "HOME_POLICY_CHANGE" ? "active" : ""} aria-pressed={selectedNewCaseType === "HOME_POLICY_CHANGE"} onClick={() => setSelectedNewCaseType("HOME_POLICY_CHANGE")}>Home Policy Change</button>
   </div>;
@@ -532,7 +553,10 @@ export default function Home() {
         </div>
       </header>
 
-      <div className="priority-strip"><div><span className="live-dot" /> {brokerMode?"Broker file intake":validationStarted?"Auditor validation live":"Auditor worksheet ready"}</div><p>{brokerMode?"Check originals and confirm applicable Key-in review pages before handing the worksheet to Auditor.":!validationStarted?"Organized source values appear in the Worksheet tab. Resolve missing and conflicting fields before key-in.":critical.length?"Resolve "+critical.length+" critical items before key-in.":"Open Worksheet to review source values and missing fields."}</p>{newCaseTypeSelector}</div>
+      <KeyInDatePanel key={caseData.case_id} data={caseData} records={ingestedDocuments} saveState={saveState} onSaved={item=>{if (activeCaseRef.current===item.case_id) setCaseData(item);}}/>
+      {opcf43Stops.length>0&&<section aria-label="OPCF 43 used vehicle STOP" role="alert" style={{padding:12,margin:"0 16px",border:"2px solid #b91c1c",background:"#fef2f2",color:"#7f1d1d"}}>{opcf43Stops.map(issue=><p key={issue.vehicle_id}><strong>{issue.message}</strong></p>)}</section>}
+      {documentRisk.alerts.some(issue=>issue.id.startsWith("opcf43-keyin-")&&issue.severity==="medium")&&<section aria-label="OPCF 43 unverified supporting evidence" role="status" style={{padding:8,margin:"0 16px",maxHeight:"15vh",overflowY:"auto",color:"#854d0e",background:"#fffbeb"}}>{documentRisk.alerts.filter(issue=>issue.id.startsWith("opcf43-keyin-")&&issue.severity==="medium").map(issue=><p key={issue.id}>{issue.message}</p>)}</section>}
+      <div className="priority-strip"><div><span className="live-dot" /> {opcf43Stops.length?"OPCF 43 ERROR / STOP":keyInDates.applicable&&!keyInDates.can_continue?(keyInDates.status==="STOP"?"MVR AGE / STOP":"Key-in dates not cleared"):brokerMode?"Broker file intake":validationStarted?"Auditor validation live":"Auditor worksheet ready"}</div><p>{keyInDates.applicable&&!keyInDates.can_continue?"Review the original date evidence before continuing Key-in. Saving, correction and readonly inspection remain available.":brokerMode?"Check originals and confirm applicable Key-in review pages before handing the worksheet to Auditor.":!validationStarted?"Organized source values appear in the Worksheet tab. Resolve missing and conflicting fields before key-in.":critical.length?"Resolve "+critical.length+" critical items before key-in.":"Open Worksheet to review source values and missing fields."}</p>{newCaseTypeSelector}</div>
 
       <div className="workspace-grid" style={{ "--documents-panel-width": `${documentsPanelWidth}px` } as React.CSSProperties}>
         <aside className="documents-panel panel">
@@ -540,7 +564,7 @@ export default function Home() {
           <div className="local-case-list"><div className="search-box"><Search /><input aria-label="Search saved cases" value={caseSearch} onChange={(event) => setCaseSearch(event.target.value)} placeholder="Search saved cases" /></div><label><input type="checkbox" checked={showArchived} onChange={(event) => setShowArchived(event.target.checked)} /> Show archived</label>{savedCases.map((item) => <button key={item.id} aria-current={item.id === caseData.case_id ? "page" : undefined} className={item.id === caseData.case_id ? "active" : ""} onClick={() => void openSavedCase(item.id)}><strong>{item.label}</strong><span>{item.insuredName || "Unnamed client"} · {titleCase(item.status)}</span></button>)}{savedCases.length === 0 && <p className="compact-empty">No matching cases.</p>}</div>
           <div className="search-box"><Search /><input aria-label="Search documents" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Find a document" /></div>
           <div className="document-list">{visibleDocs.map((doc) => <div className="document-item" key={doc.id}><div className={`doc-icon ${doc.conflict ? "conflict" : doc.received ? "found" : doc.required ? "missing" : "optional"}`}>{doc.conflict ? <FileWarning /> : doc.received ? <FileCheck2 /> : doc.required ? <XCircle /> : <FileCheck2 />}</div><div className="doc-copy"><strong>{doc.name}</strong><span>{doc.conflict ? "Conflict" : doc.received ? "Found" : doc.required ? "Missing" : "Optional"}</span></div><Select value={doc.category} onValueChange={(value) => changeDocumentCategory(doc.id, value)}><SelectTrigger size="sm" className="category-trigger" aria-label={`Change ${doc.name} category`}><ChevronDown /></SelectTrigger><SelectContent>{["signed_application", "quote", "ownership", "bill_of_sale", "vehicle_photo", "diploma", "payment_authorization", "cancellation_request", "mvr", "dash", "previous_policy", "lease_agreement", "mortgage_document", "void_cheque", "supporting_document"].map((category) => <SelectItem key={category} value={category}>{titleCase(category)}</SelectItem>)}</SelectContent></Select></div>)}{visibleDocs.length === 0 && <p className="compact-empty">No matching checklist documents.</p>}</div>
-          <IngestionPanel subjects={[...caseData.drivers.filter(d => d.id).map(d => ({ id: d.id!, type: "DRIVER", label: `${d.name} · ${d.licence_number || d.id}` })), ...caseData.vehicles.filter(v => v.id).map(v => ({ id: v.id!, type: "VEHICLE", label: `${v.year} ${v.make} ${v.model} · ${v.vin || v.id}` }))]} caseId={caseData.case_id} insuredName={caseData.insured.name === "New client" ? undefined : caseData.insured.name} records={ingestedDocuments} repository={localRepositories.documents} inputRef={documentUploadRef} onChange={updateIngestedDocuments} onAudit={(action, documentId) => void localRepositories.cases.recordAction(caseData.case_id, action, {}, documentId)} />
+          <IngestionPanel key={caseData.case_id} subjects={[...caseData.drivers.filter(d => d.id).map(d => ({ id: d.id!, type: "DRIVER", label: `${d.name} · ${d.licence_number || d.id}` })), ...caseData.vehicles.filter(v => v.id).map(v => ({ id: v.id!, type: "VEHICLE", label: `${v.year} ${v.make} ${v.model} · ${v.vin || v.id}` }))]} caseId={caseData.case_id} insuredName={caseData.insured.name === "New client" ? undefined : caseData.insured.name} records={ingestedDocuments} repository={localRepositories.documents} inputRef={documentUploadRef} onChange={updateIngestedDocuments} onAudit={(action, documentId) => void localRepositories.cases.recordAction(caseData.case_id, action, {}, documentId)} />
           <div className="screenshot-zone"><span>Portal screenshot source</span><strong>Upload and classify ready</strong><p>Image OCR remains behind the extraction-provider contract.</p></div>
         </aside>
 
@@ -548,7 +572,7 @@ export default function Home() {
 
         <section ref={centerPanelRef} className="keyin-panel panel">
           {carrierRuleFor(caseData.policy.company)?.groupDiscountFirst && <GroupDiscountCard validation={groupReview.validation} onSelect={setGroupSelected} onConfirmMembership={confirmMembership} />}
-          <div className="case-title"><div><p className="eyebrow">{caseData.case_id} · {titleCase(caseData.case_type)}</p><h1>{caseData.insured.name || "Unnamed client"}</h1><p>{caseData.policy.company || "Carrier not entered"} · Eff. {caseData.policy.effective_date || "not entered"} · Quote {caseData.policy.quote_number || "not entered"}</p></div><div className="case-title-actions"><Button size="sm" variant="outline" onClick={() => void renameCase()}>Rename</Button><Button size="sm" variant="outline" onClick={() => void archiveCase()}><Archive /> Archive</Button><Button size="sm" variant="outline" className="delete-case" onClick={() => void deleteCase()}><Trash2 /> Delete</Button>{!isPolicyChange(caseData) && <div className="signed-verify"><label><input type="checkbox" checked={Boolean(caseData.signed)} disabled={!caseData.signed && signedEvidenceOptions.length === 0} onChange={(event) => void toggleSignedVerified(event.target.checked)} /> Signed application verified</label>{!caseData.signed && signedEvidenceChoice && <><Select value={signedEvidenceChoice.value} onValueChange={setSignedDocChoice}><SelectTrigger size="sm" aria-label="Signed application document"><SelectValue /></SelectTrigger><SelectContent>{signedEvidenceOptions.map((option) => <SelectItem key={option.value} value={option.value}>{option.label}</SelectItem>)}</SelectContent></Select><a href={localRepositories.documents.openUrl(signedEvidenceChoice.documentId)} target="_blank" rel="noreferrer">Open source</a></>}{!caseData.signed && signedEvidenceOptions.length === 0 && <small>Upload a signed application file first.</small>}<small>Confirm only after you have verified the signed application document.</small></div>}{!brokerMode&&<><Button size="sm" variant="outline" onClick={() => void (status === "keyed" ? markIncomplete() : markComplete())}>{completionActionLabel(status)}</Button><StartKeyIn data={caseData} assessment={claims} alerts={activeAlerts} onStart={beginValidation} /><div className="case-score"><span>{alerts.filter((item) => item.resolved).length}</span><small>resolved</small></div></>}</div></div>
+          <div className="case-title"><div><p className="eyebrow">{caseData.case_id} · {titleCase(caseData.case_type)}</p><h1>{caseData.insured.name || "Unnamed client"}</h1><p>{caseData.policy.company || "Carrier not entered"} · Eff. {caseData.policy.effective_date || "not entered"} · Quote {caseData.policy.quote_number || "not entered"}</p></div><div className="case-title-actions"><Button size="sm" variant="outline" onClick={() => void renameCase()}>Rename</Button><Button size="sm" variant="outline" onClick={() => void archiveCase()}><Archive /> Archive</Button><Button size="sm" variant="outline" className="delete-case" onClick={() => void deleteCase()}><Trash2 /> Delete</Button>{!isPolicyChange(caseData) && <div className="signed-verify"><label><input type="checkbox" checked={Boolean(caseData.signed)} disabled={!caseData.signed && signedEvidenceOptions.length === 0} onChange={(event) => void toggleSignedVerified(event.target.checked)} /> Signed application verified</label>{!caseData.signed && signedEvidenceChoice && <><Select value={signedEvidenceChoice.value} onValueChange={setSignedDocChoice}><SelectTrigger size="sm" aria-label="Signed application document"><SelectValue /></SelectTrigger><SelectContent>{signedEvidenceOptions.map((option) => <SelectItem key={option.value} value={option.value}>{option.label}</SelectItem>)}</SelectContent></Select><a href={localRepositories.documents.openUrl(signedEvidenceChoice.documentId)} target="_blank" rel="noreferrer">Open source</a></>}{!caseData.signed && signedEvidenceOptions.length === 0 && <small>Upload a signed application file first.</small>}{caseData.submission_origin && <small>Imported case: retained signing evidence may be prior Broker history. Import itself does not record a fresh manual review here; check the current originals.</small>}<small>Manual Broker confirmation, including scans: open the selected current original and inspect all required signature boxes. No name/stroke/authenticity matching; this does not confirm a signing date or bypass date/other STOPs.</small></div>}{!brokerMode&&<><Button size="sm" variant="outline" onClick={() => void (status === "keyed" ? markIncomplete() : markComplete())}>{completionActionLabel(status)}</Button><StartKeyIn dateReady={keyInDates.can_continue} data={caseData} assessment={claims} alerts={activeAlerts} onStart={beginValidation} /><div className="case-score"><span>{alerts.filter((item) => item.resolved).length}</span><small>resolved</small></div></>}</div></div>
           {brokerMode?<BrokerIntakePanel data={caseData} records={ingestedDocuments} onChange={setCaseData}/>:<Tabs value={activeTab} onValueChange={setActiveTab} className="case-tabs"><TabsList variant="line" className="tab-strip">{tabs.map((tab) => <TabsTrigger key={tab} value={tab}>{tab === "prior" ? "Prior Insurance" : titleCase(tab)}</TabsTrigger>)}</TabsList><div className="tab-body"><TabsContent value="worksheet"><AuditorWorksheetPanel data={caseData} records={ingestedDocuments}/></TabsContent><TabsContent value="overview"><Overview data={caseData} isHab={isHab} /></TabsContent><TabsContent value="driver"><DriverView data={caseData} proposals={proposedDrivers(ingestedDocuments, caseData.drivers)} onConfirm={confirmProposedDriver} /></TabsContent><TabsContent value="vehicle"><VehicleView data={caseData} /></TabsContent><TabsContent value="prior"><PriorView data={caseData} /></TabsContent><TabsContent value="claims"><ClaimsView assessment={claims} /></TabsContent><TabsContent value="coverage"><CoverageView data={caseData} /></TabsContent><TabsContent value="property"><PropertyView data={caseData} /></TabsContent>{isPolicyChange(caseData) && <TabsContent value="change"><PolicyChangeView key={caseData.case_id} data={caseData} onChange={updatePolicyChange} /></TabsContent>}<TabsContent value="payment"><PaymentView data={caseData} /></TabsContent></div></Tabs>}
           {!brokerMode&&isPolicyChange(caseData) && <NameChangeSection data={caseData} onChange={updatePolicyChange} />}
         </section>
@@ -578,7 +602,7 @@ export default function Home() {
           <div className="notes-card"><div className="notes-heading"><div><p className="eyebrow">Broker-ready</p><h2>Notes generator</h2></div><Select value={noteType} onValueChange={(value) => { setCaseNotes((current) => ({ ...current, [noteType]: note })); setNoteType(value); setNote(caseNotes[value] ?? ""); }}><SelectTrigger size="sm"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="portal">Portal note</SelectItem><SelectItem value="uw">UW note</SelectItem><SelectItem value="audit">Audit reply</SelectItem><SelectItem value="policy">Policy change</SelectItem></SelectContent></Select></div>{noteType === "portal" && <label className="limit-control">Character limit <input type="number" min="80" max="1000" value={noteLimit} onChange={(event) => setNoteLimit(Number(event.target.value))} /></label>}<Textarea value={note} onChange={(event) => setNote(event.target.value)} placeholder="Generate a concise note from this case." /><div className={`character-count ${note.length > noteLimit && noteType === "portal" ? "over" : ""}`}>Characters: {note.length} / {noteType === "portal" ? noteLimit : "—"}</div><div className="note-actions"><Button variant="outline" onClick={generateNote}>Generate</Button><Button onClick={copyNote} disabled={!note}><Clipboard /> {copied ? "Copied" : "Copy"}</Button></div></div></>}
         </aside>
       </div>
-      <Dialog open={settingsOpen} onOpenChange={setSettingsOpen}><DialogContent><DialogHeader><DialogTitle>Local storage</DialogTitle><DialogDescription>BrokerDesk keeps its database and source files on this Windows computer.</DialogDescription></DialogHeader>{storageStats ? <div className="storage-settings"><dl><KeyValue label="Data location" value={storageStats.dataLocation} /><KeyValue label="Database" value={storageStats.database} /><KeyValue label="Documents" value={`${storageStats.documentCount} files · ${(storageStats.documentBytes / 1024 / 1024).toFixed(1)} MB`} /><KeyValue label="Cases" value={storageStats.caseCount} /><KeyValue label="Last backup" value={storageStats.lastBackupAt ?? "Never"} /></dl><div className="storage-actions"><Button variant="outline" onClick={() => void localRepositories.storage.openFolder()}><FolderOpen /> Open folder</Button><Button variant="outline" onClick={() => void navigator.clipboard.writeText(storageStats.dataLocation)}><Clipboard /> Copy path</Button><Button onClick={async () => { const result = await localRepositories.storage.exportBackup(); setStorageMessage(`Backup created: ${result.path}`); setStorageStats(await localRepositories.storage.stats()); }}><HardDrive /> Export backup</Button><Button variant="outline" onClick={async () => { const result = await localRepositories.storage.cleanTemp(); setStorageMessage(`Removed ${result.removed} temporary item(s).`); }}><Trash2 /> Clean temp</Button></div></div> : <p>Loading local storage…</p>}{storageMessage && <p className="storage-message">{storageMessage}</p>}<DialogFooter><Button variant="outline" onClick={() => setSettingsOpen(false)}>Close</Button></DialogFooter></DialogContent></Dialog>
+      <Dialog open={settingsOpen} onOpenChange={setSettingsOpen}><DialogContent><DialogHeader><DialogTitle>Local storage</DialogTitle><DialogDescription>BrokerDesk keeps its database and source files on this Windows computer.</DialogDescription></DialogHeader>{storageStats ? <div className="storage-settings"><dl><KeyValue label="Data location" value={storageStats.dataLocation} /><KeyValue label="Database" value={storageStats.database} /><KeyValue label="Documents" value={`${storageStats.documentCount} files · ${(storageStats.documentBytes / 1024 / 1024).toFixed(1)} MB`} /><KeyValue label="Cases" value={storageStats.caseCount} /><KeyValue label="Last backup" value={storageStats.lastBackupAt ?? "Never"} /></dl><div className="storage-actions"><Button variant="outline" onClick={() => void localRepositories.storage.openFolder()}><FolderOpen /> Open folder</Button><Button variant="outline" onClick={() => void navigator.clipboard.writeText(storageStats.dataLocation)}><Clipboard /> Copy path</Button><Button onClick={async () => { const result = await localRepositories.storage.exportBackup(); setStorageMessage(`Backup created: ${result.path}`); setStorageStats(await localRepositories.storage.stats()); }}><HardDrive /> Export backup</Button><Button variant="outline" disabled><Trash2 /> Clean temp (paused)</Button></div><p className="storage-message">Temporary cleanup is paused to preserve unfinished imports. Files have been kept.</p></div> : <p>Loading local storage…</p>}{storageMessage && <p className="storage-message">{storageMessage}</p>}<DialogFooter><Button variant="outline" onClick={() => setSettingsOpen(false)}>Close</Button></DialogFooter></DialogContent></Dialog>
     </main>
   );
 }
@@ -590,8 +614,8 @@ function GroupDiscountCard({ validation, onSelect, onConfirmMembership }: { vali
   return <section className={`group-card validation-${validation.status.toLowerCase()}`}><div className="group-card-head"><div><p className="eyebrow">Carrier requirement · first</p><h2>GROUP DISCOUNT: {validation.selectionConfirmed ? validation.selected ? "YES" : "NO" : "NOT CONFIRMED"}</h2></div><div className="type-toggle"><button className={validation.selectionConfirmed && validation.selected ? "active" : ""} onClick={() => onSelect(true)}>Yes</button><button className={validation.selectionConfirmed && !validation.selected ? "active" : ""} onClick={() => onSelect(false)}>No</button></div></div>{validation.selected && <><div className="group-grid">{item("Association", validation.association ?? "CTSAC")}{item("CTSAC application", app ? "Found" : "Missing", app ? "good" : "bad")}{item("Degree / diploma", diploma ? "Found" : "Missing", diploma ? "good" : "bad")}{item("Applicant match", validation.identity_status ? titleCase(validation.identity_status) : "Not checked", validation.identity_status === "MATCH" ? "good" : validation.identity_status === "CONFLICT" ? "bad" : "warn")}{item("Application complete", app?.applicant_signature && app.application_date ? "Check passed" : "Needs review", app?.applicant_signature && app.application_date ? "good" : "bad")}{item("Membership status", titleCase(app?.internal_status ?? "not_confirmed"), app?.internal_status === "approved" ? "good" : app?.internal_status === "declined" ? "bad" : "warn")}</div><div className="group-validation"><span>Validation</span><strong>{titleCase(validation.status)}</strong>{app && (!app.internal_status || app.internal_status === "not_confirmed") && <Button size="sm" variant="outline" onClick={onConfirmMembership}>Confirm membership</Button>}</div></>}</section>;
 }
 
-function StartKeyIn({ data, alerts, onStart, assessment }: { assessment: ClaimAssessment; data: InsuranceCase; alerts: ReturnType<typeof runRules>; onStart: () => void }) {
-  return <Sheet><SheetTrigger asChild><Button size="sm" className="start-keyin" onClick={onStart}>Start key-in</Button></SheetTrigger><SheetContent className="keyin-sheet"><SheetHeader><SheetTitle>Complete key-in summary</SheetTitle><SheetDescription>Wrong, missing, and blocking items first. Payment is last.</SheetDescription></SheetHeader><CompleteSummary data={data} alerts={alerts} assessment={assessment} /></SheetContent></Sheet>;
+function StartKeyIn({ data, alerts, onStart, assessment, dateReady }: { dateReady:boolean; assessment: ClaimAssessment; data: InsuranceCase; alerts: ReturnType<typeof runRules>; onStart: () => void }) {
+  return <Sheet><SheetTrigger asChild><Button size="sm" className="start-keyin" onClick={()=>{if(dateReady)onStart();}}>{dateReady?"Start key-in":"Review key-in dates (not cleared)"}</Button></SheetTrigger><SheetContent className="keyin-sheet"><SheetHeader><SheetTitle>Complete key-in summary</SheetTitle><SheetDescription>{dateReady?"Wrong, missing, and blocking items first. Payment is last.":"Dates not cleared. Readonly summary; do not continue Key-in or bind."}</SheetDescription></SheetHeader><CompleteSummary data={data} alerts={alerts} assessment={assessment} /></SheetContent></Sheet>;
 }
 
 function SummaryBlock({ title, children }: { title: string; children: React.ReactNode }) { return <section className="summary-block"><h3>{title}</h3><dl>{children}</dl></section>; }
@@ -704,4 +728,4 @@ function PaymentView({ data }: { data: InsuranceCase }) {
 
 function ReviewGroup({ title, count, tone, children }: { title: string; count: number; tone: string; children: React.ReactNode }) { return <section className={`review-group ${tone}`}><div className="review-title"><h2>{title}</h2><span>{count}</span></div><div className="review-items">{children}</div></section>; }
 function EmptyReview({ label }: { label: string }) { return <div className="empty-review"><CheckCircle2 /> {label}</div>; }
-function AlertCard({ alert, data, onResolve, onOverride }: { alert: ReturnType<typeof runRules>[number]; data: InsuranceCase; onResolve: (field: string | undefined, source?: FieldSourceName) => void; onOverride: (code: Alert["code"]) => void }) { const field = data.field_sources.find((item) => item.field === alert.field); return <article className={`alert-card ${alert.severity}`}><div className="alert-card-top">{alert.severity === "high" ? <CircleAlert /> : <AlertTriangle />}<div><span>{alert.severity}</span><strong>{alert.message}</strong></div></div><SourceValues values={alert.sourceValues ?? []} /><div className="resolution-actions">{field && <>{field.values.map((item, index) => field.values.filter(candidate => candidate.source === item.source).length === 1 ? <button key={`${item.source}-${item.documentId ?? "manual"}-${index}`} onClick={() => onResolve(alert.field, item.source)}>Use {titleCase(item.source).replace("Signed ", "")}</button> : null)}{field.values.some((item) => field.values.filter(candidate => candidate.source === item.source).length > 1) && <span>Multiple sources of the same type: enter a broker-confirmed value after reviewing each source.</span>}<button onClick={() => onResolve(alert.field)}>Enter correct value</button></>}<button className="override-button" onClick={() => onOverride(alert.code)}>Broker override</button></div></article>; }
+function AlertCard({ alert, data, onResolve, onOverride }: { alert: ReturnType<typeof runRules>[number]; data: InsuranceCase; onResolve: (field: string | undefined, source?: FieldSourceName) => void; onOverride: (code: Alert["code"]) => void }) { const field = data.field_sources.find((item) => item.field === alert.field); return <article className={`alert-card ${alert.severity}`}><div className="alert-card-top">{alert.severity === "high" ? <CircleAlert /> : <AlertTriangle />}<div><span>{alert.severity}</span><strong>{alert.message}</strong></div></div><SourceValues values={alert.sourceValues ?? []} showLinks={alert.showSourceLinks} /><div className="resolution-actions">{field && <>{field.values.map((item, index) => field.values.filter(candidate => candidate.source === item.source).length === 1 ? <button key={`${item.source}-${item.documentId ?? "manual"}-${index}`} onClick={() => onResolve(alert.field, item.source)}>Use {titleCase(item.source).replace("Signed ", "")}</button> : null)}{field.values.some((item) => field.values.filter(candidate => candidate.source === item.source).length > 1) && <span>Multiple sources of the same type: enter a broker-confirmed value after reviewing each source.</span>}<button onClick={() => onResolve(alert.field)}>Enter correct value</button></>}<button className="override-button" onClick={() => onOverride(alert.code)}>Broker override</button></div></article>; }

@@ -7,6 +7,7 @@ export interface InboxCase {
   package_id: string; source_case_id: string; case_id: string; revision: number;
   system: "new-business" | "policy-change"; broker_id: string; broker_name: string;
   submitted_at: string; imported_at: string; label: string; insured_name: string;
+  case_type?: InsuranceCase["case_type"];
   carrier: string; status: "pending" | "in_progress" | "completed";
   assignee: string | null; lease_until: string | null; effective_date: string;
   warnings: Array<{code:string;message:string;field?:string;vehicle_id?:string}>;
@@ -77,16 +78,71 @@ export async function pilotWarningFacts(id:string,facts:IntakeWarningFacts):Prom
     method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(facts)}));
   return response.json();
 }
+export interface SubmissionImportResult {
+  imported: boolean; duplicate: boolean; package_id: string; case_id: string; system: string;
+}
 export async function pilotImport(file: File) {
   const response = await checked(await fetch(`${API}/submissions/import?filename=${encodeURIComponent(file.name)}`, {
     method:"POST",headers:{"Content-Type":"application/zip"},body:file }));
-  return response.json() as Promise<{imported:boolean;duplicate:boolean;package_id:string;case_id:string;system:string}>;
+  return response.json() as Promise<SubmissionImportResult>;
+}
+export async function pilotRetryInterruptedImport(packageId: string, file: File): Promise<SubmissionImportResult> {
+  const response = await checked(await fetch(`${API}/inbox/interrupted-imports/${encodeURIComponent(packageId)}/retry?filename=${encodeURIComponent(file.name)}`, {
+    method: "POST", headers: {"Content-Type": "application/zip"}, body: file
+  }));
+  return response.json();
+}
+export interface InterruptedDiscardPreview {
+  package_id: string; manifest_sha256: string; registration_version: string; updated_at: string; execution_authorized: false;
+}
+export async function pilotPreviewInterruptedDiscard(packageId: string): Promise<InterruptedDiscardPreview> {
+  const response=await checked(await fetch(`${API}/inbox/interrupted-imports/${encodeURIComponent(packageId)}/discard`,{cache:"no-store"}));
+  return response.json();
+}
+export async function pilotDiscardInterruptedImport(preview: InterruptedDiscardPreview): Promise<{
+  discarded: boolean; package_id: string; untracked_files: "PRESERVED";
+}> {
+  const response=await checked(await fetch(`${API}/inbox/interrupted-imports/${encodeURIComponent(preview.package_id)}/discard`,{
+    method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({manifest_sha256:preview.manifest_sha256,
+      expected_registration_version:preview.registration_version,confirmed:true,acknowledge_untracked_files:true})}));
+  return response.json();
 }
 export async function pilotInbox(system: "new-business" | "policy-change"): Promise<InboxCase[]> {
   const response=await checked(await fetch(`${API}/inbox?system=${system}`,{cache:"no-store"}));
   return response.json();
 }
+export interface InterruptedImport {
+  package_id: string | null;
+  handling: "RETRY_CANDIDATE" | "MANUAL_REVIEW";
+  reason: "EMPTY_PENDING" | "PARTIAL_IMPORT" | "LOCK_PRESENT"
+    | "INCONSISTENT_STATE" | "STATE_UNCERTAIN" | "DATABASE_UNAVAILABLE";
+  updated_at: string | null;
+  execution_authorized: false;
+}
+export async function pilotInterruptedImports(): Promise<InterruptedImport[]> {
+  const response = await checked(await fetch(`${API}/inbox/interrupted-imports`, {cache: "no-store"}));
+  return response.json();
+}
 export async function pilotTaskAction(packageId:string,action:"claim"|"release"|"renew"|"complete") {
   const response=await checked(await fetch(`${API}/inbox/${encodeURIComponent(packageId)}/${action}`,{method:"POST"}));
   return response.json();
+}
+
+/** Explicit, original-linked date confirmation; never inferred from upload time. */
+export async function pilotSaveKeyInDate(caseId:string,request:Record<string,unknown>):Promise<InsuranceCase> {
+  return (await checked(await fetch(`${API}/cases/${encodeURIComponent(caseId)}/keyin-date-evidence`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(request)}))).json();
+}
+
+// Local preparation only: originals and subject confirmation never send email or change Case state.
+export async function pilotNewAppsPreview(id:string):Promise<import("./newapps-export.ts").NewAppsPreview>{
+ return (await checked(await fetch(API+"/cases/"+encodeURIComponent(id)+"/newapps-export",{cache:"no-store"}))).json();
+}
+export async function pilotNewAppsFresh(id:string,snapshot:string){
+ const preview=await pilotNewAppsPreview(id);if(preview.snapshot!==snapshot)throw Error("Case or attachments changed. Reopen NewApps preview and confirm again.");
+}
+export const pilotNewAppsOriginal=(id:string)=>API+"/documents/"+encodeURIComponent(id)+"/file";
+export async function pilotNewAppsDownload(id:string,snapshot:string,documentIds:string[]):Promise<string>{
+ const response=await checked(await fetch(API+"/cases/"+encodeURIComponent(id)+"/newapps-export/zip",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({snapshot,documentIds})}));
+ const filename=response.headers.get("Content-Disposition")?.match(/filename="([^"]+)"/)?.[1]??"NewApps-originals.zip";
+ const url=URL.createObjectURL(await response.blob());try{const a=document.createElement("a");a.href=url;a.download=filename;document.body.appendChild(a);a.click();a.remove();}finally{setTimeout(()=>URL.revokeObjectURL(url),2000);}return filename;
 }

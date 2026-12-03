@@ -2,7 +2,7 @@ import type { DocumentType, ExtractionWarning, FieldEvidence, ParsedEntity, Pars
 import { LayoutReader, cleanLayoutText, evidenceOf, joinCells, labelKey, templateDate, type LayoutCell } from './layout-reader.ts';
 import { extractAppliedQuoteNumber } from './applied-quote-number.ts';
 
-type Kind = 'text' | 'number' | 'money' | 'date' | 'bool' | 'vin' | 'licence' | 'person' | 'year';
+type Kind = 'text' | 'number' | 'money' | 'date' | 'bool' | 'vin' | 'licence' | 'person' | 'year' | 'mortgage-count';
 interface Spec { key: string; labels: string[]; kind: Kind; }
 const spec = (key: string, labels: string, kind: Kind = 'text'): Spec => ({key,labels:labels.split('|'),kind});
 const vehicleSpecs: Spec[] = [
@@ -28,11 +28,11 @@ const driverSpecs: Spec[] = [
   spec('retired','Retired','bool'), spec('studentAwayKm','Student Away at School (km)','number'),
 ];
 const propertySpecs: Spec[] = [
-  spec('riskAddress','Location'), spec('hydrantDistance','Metres to Hydrant'), spec('firehallDistance','Kilometres to Firehall'),
+  spec('riskAddress','Location|Risk Address'), spec('hydrantDistance','Metres to Hydrant'), spec('firehallDistance','Kilometres to Firehall'),
   spec('coverageType','Coverage Type'), spec('dwellingValue','Dwelling Value','money'), spec('dwellingCoverage','Dwelling Coverage','money'),
   spec('deductible','Deductible','money'), spec('liability','Liability','money'),
   spec('ownerOccupied','Owner Occupied','bool'), spec('yearBuilt','Year Dwelling Built','year'),
-  spec('occupiedSince','Occupied Since','date'), spec('numberOfMortgages','Number of Mortgages','number'),
+  spec('occupiedSince','Occupied Since','date'), spec('numberOfMortgages','Number of Mortgages','mortgage-count'),
   spec('families','Number of Families','number'), spec('units','Number Of Units','number'),
   spec('structure','Structure'), spec('construction','Construction'), spec('exteriorFinish','Exterior Finish'),
   spec('garage','Garage'), spec('garageCars','# of Cars','number'), spec('inLawSuite','In-law Suite','bool'),
@@ -52,6 +52,7 @@ const policySpecs: Spec[] = [
   spec('nsfCount','Number of NSFs','number'),
 ];
 const personSpecs: Spec[] = [spec('namedInsured','Name','person'),spec('dob','Date of birth','date'),spec('gender','Gender'),spec('retired','Retired','bool')];
+const dwellingHeading = /^(?:(?:Primary|Secondary|Additional)\s+Dwelling\b|Dwelling\s+\d+\s+of\s+\d+\b)/i;
 const headings = ['Drivers','Coverages','Claims','Convictions','Lapses','Policy Information','Insured Information',
   'Co-Insured Information','Applicant Information','Co-Applicant Information','Telematics Information','Additional Customer Information','Dwelling Information','Primary Heating','Security','Preventative Measures','Extended Coverages'];
 const extraLabels = ['Vehicle Type','Single Vehicle MVD','km at Purchase','Anti-Theft - Engraving',
@@ -73,6 +74,7 @@ function validValue(text: string, kind: Kind): unknown {
   if (!clean || clean.length > 260 || dictionaryKeys.has(labelKey(clean))) return undefined;
   if(kind==='vin')return /^[A-HJ-NPR-Z0-9]{17}$/i.test(clean)?clean.toUpperCase():undefined;
   if(kind==='licence')return /^[A-Z0-9][A-Z0-9 -]{5,24}$/i.test(clean)&&/\d{4}/.test(clean)?clean.toUpperCase().replace(/[ -]/g,''):undefined;
+  if(kind==='mortgage-count')return /^\d{1,2}$/.test(clean)?Number(clean):undefined;
   if(kind==='date')return templateDate(clean,'MDY');
   if(kind==='bool')return /^(yes|no)$/i.test(clean)?/^yes$/i.test(clean):undefined;
   if(kind==='number'||kind==='money'||kind==='year'){
@@ -105,14 +107,14 @@ function rangeFor(reader:LayoutReader,name:string,from=-Infinity,to=Infinity):[n
   const start=reader.cells.find(c=>c.box.y>=from && c.box.y<to && labelKey(c.text)===labelKey(name));
   if(!start)return;
   const end=reader.cells.find(c=>c.box.y>start.box.y+start.box.height && c.box.y<to &&
-    (headings.some(h=>labelKey(h)===labelKey(c.text)) || /^(?:Vehicle|Driver)\s+\d+\s+of\s+\d+\b|^Primary Dwelling\b/i.test(c.text)));
+    (headings.some(h=>labelKey(h)===labelKey(c.text)) || (/^(?:Vehicle|Driver)\s+\d+\s+of\s+\d+\b/i.test(c.text) || dwellingHeading.test(c.text))));
   return [start.box.y+start.box.height,Math.min(end?.box.y??Infinity,to)];
 }
 /** Applied's geometric value-above-label tables. No positional text fallback on a known table. */
 export function parseAppliedRating(raw:RawExtractedDocument,type:DocumentType):ParsedSource|undefined{
   const text=raw.text??raw.pages?.map(p=>p.text??'').join('\n')??'';
   const knownLayout=/Applied (?:Rating Services|Systems)/i.test(text) ||
-    /Vehicle\s+\d+\s+of\s+\d+|Driver\s+\d+\s+of\s+\d+|Primary Dwelling/i.test(text) ||
+    /(?:Vehicle|Driver)\s+\d+\s+of\s+\d+|(?:Primary|Secondary|Additional)\s+Dwelling|Dwelling\s+\d+\s+of\s+\d+/i.test(text) ||
     /(?:Co-)?Applicant Information/i.test(text)&&/First Name|Last Name/i.test(text);
   if(!knownLayout)return;
   const result:ParsedSource={documentId:String(raw.metadata?.fileId??'unidentified'),documentType:type,
@@ -130,10 +132,18 @@ export function parseAppliedRating(raw:RawExtractedDocument,type:DocumentType):P
     const reader=new LayoutReader(page,dictionary);
     if(!reader.cells.length){result.warnings.push({code:'NEEDS_REVIEW',severity:'medium',message:`Page ${page.page} needs layout coordinates before Applied table values can be extracted.`});continue;}
     // Only explicit entity/table headings establish identity. A VIN elsewhere on the page does not.
-    const entityHeaders=reader.cells.filter(c=>/^(?:Vehicle|Driver)\s+\d+\s+of\s+\d+\b|^Primary Dwelling\b/i.test(c.text));
+    const entityHeaders=reader.cells.filter(c=>(/^(?:Vehicle|Driver)\s+\d+\s+of\s+\d+\b/i.test(c.text) || dwellingHeading.test(c.text)));
+    const dwellings=entityHeaders.filter(c=>dwellingHeading.test(c.text));
+    const ambiguousDwellingRows=dwellings.some((heading,i)=>{
+      const next=dwellings[i+1];
+      return next && next.box.y <= heading.box.y + heading.box.height + 2;
+    });
+    if(!auto && ambiguousDwellingRows)result.warnings.push({code:'NEEDS_REVIEW',field:'numberOfMortgages',severity:'medium',
+      message:'Dwelling sections overlap on physical page '+(page.pageNumber??page.page)+'; review each location manually. No property count was selected.'});
     for(const [index,header] of entityHeaders.entries()){
       const vehicle=/^Vehicle/i.test(header.text),driver=/^Driver/i.test(header.text);
       if(auto&&!vehicle&&!driver||!auto&&(vehicle||driver))continue;
+      if(!auto && ambiguousDwellingRows)continue;
       const kind=vehicle?'VEHICLE':driver?'DRIVER':'PROPERTY';
       const id=`${kind.toLowerCase()}-p${page.page}-${index}`;
       const entity:ParsedEntity={id,kind,label:header.text,excluded:/\bexcluded\b/i.test(header.text),data:{},fieldEvidence:{},warnings:[]};

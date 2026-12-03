@@ -4,12 +4,13 @@ import type { ClassificationResult, DocumentExtractor, DocumentParser, DocumentT
 import { ownershipFields } from "./ownership-fields.ts";
 import { parseAppliedRating } from "./applied-rating-parser.ts";
 import { extractAppliedQuoteNumber } from "./applied-quote-number.ts";
+import { templateDate } from "./layout-reader.ts";
 import { parseSignedApplication } from "./signed-application-layout.ts";
 import { parseMvrLayout, parseDashLayout } from "./driver-report-layout.ts";
 const CRITICAL_FIELD_CONFIDENCE = .9;
 export const EXTRACTION_PIPELINE_VERSION = 2;
-// Step 5B-01: bump AUTO_QUOTE only; other v8 parsers stay valid.
-export const PARSER_VERSION = 9;
+// HAB v11 includes conservative mortgage count and dwelling grouping fixes.
+export const PARSER_VERSION = 11;
 // Reparse only sources whose structured fields changed; binary proof photos and
 // signature-only files do not need OCR to remain valid supporting evidence.
 export function requiredParserVersion(record: UploadedDocumentRecord) {
@@ -17,7 +18,8 @@ export function requiredParserVersion(record: UploadedDocumentRecord) {
     ...(record.packagePages??[]).map(page=>page.classification.documentType)];
   const expanded=new Set<DocumentType>([
     "AUTO_APPLICATION","AUTO_QUOTE","HAB_APPLICATION","HAB_QUOTE","POLICY_CHANGE"]);
-  return kinds.includes("AUTO_QUOTE")?PARSER_VERSION:
+  return kinds.some(type=>type==="HAB_APPLICATION"||type==="HAB_QUOTE")?PARSER_VERSION:
+    kinds.includes("AUTO_QUOTE")?9:
     kinds.some(type=>isDriverReport(type)||expanded.has(type))?8:3;
 }
 
@@ -110,6 +112,13 @@ export function classifyDocument(fileName: string, mimeType: string, text = ""):
     if (candidate.patterns.some(pattern => pattern.test(name)))
       return from(candidate.type, "Document filename identifies its type.", candidate.score);
 
+  // A numbered CSIO OAF continuation is not stand-alone proof. With no
+  // explicit type, leave the page for boundary review rather than classify it
+  // from incidental "ownership" or "MVR" in form questions or remarks.
+  if (mimeType === "application/pdf" &&
+      /^\s*CSIO\s*[-–]\s*Ontario Application for Automobile Insurance\s+ON1001[A-Z]\s+\d{6}\s+Page\s+\d+\s+of\s+\d+\b/im.test(text))
+    return from("OTHER", "Numbered OAF continuation needs application boundary review.", .85);
+
   // These categories need a stand-alone TITLE, not just a word in a quote.
   const specialized: Partial<Record<DocumentType, RegExp>> = {
     WINTER_TIRE_PROOF: /^(?:winter[ \t]+tires?[ \t]+(?:declaration|proof|certificate)|confirmation[ \t]+of[ \t]+winter[ \t]+tires?)\b/im,
@@ -152,6 +161,14 @@ export class LocalTextProvider implements ExtractionProvider {
     return { pages: [], metadata: { provider: "local_metadata", fileName: file.name, requiresProvider: file.type === "application/pdf" ? "pdf_text_or_ocr" : "image_ocr" }, confidence: .2 };
   }
 }
+
+// Normalize calendar dates only when their written order is unambiguous.
+// Signature timestamps and Toronto conversion remain in keyin-date-review.
+const habCalendarDate = (value: string) => {
+  if (/^\d{4}[/-]/.test(value)) return templateDate(value, "YMD");
+  const candidates = [...new Set((["MDY", "DMY"] as const).map(order => templateDate(value, order)).filter(Boolean))];
+  return candidates.length === 1 ? candidates[0] : undefined;
+};
 
 const valueFrom = (text: string, labels: string[], strictInline = false) => {
   // Longest label first: 'Structure Type' must not be parsed as 'Structure' with value 'Type: ...'.
@@ -221,7 +238,10 @@ abstract class KeyValueParser implements DocumentParser<Record<string, unknown>>
     const fieldEvidence: ParsedSource["fieldEvidence"] = {};
     const rejected: ExtractionWarning[] = [];
     for (const [field, labels] of Object.entries(this.fields)) {
-      const value = valueFrom(text, labels, strictApplication);
+      const rawValue = valueFrom(text, labels, strictApplication);
+      const value = rawValue !== undefined && field === "effectiveDate" &&
+        (this.documentType === "HAB_APPLICATION" || this.documentType === "HAB_QUOTE")
+        ? habCalendarDate(rawValue) ?? rawValue : rawValue;
       if (value !== undefined) {
         const invalid = strictApplication && (
           /Date$|^dob$|^priorEffective$|^priorExpiry$|Since$/.test(field) && !/^(?:\d{4}-\d{2}-\d{2}|\d{1,2}\/\d{1,2}\/\d{4})$/.test(value) ||
@@ -237,6 +257,32 @@ abstract class KeyValueParser implements DocumentParser<Record<string, unknown>>
         fieldEvidence[field] = [{ page: page?.pageNumber ?? page?.page ?? 1, text: value, boundingBox: block?.boundingBox, confidence: block?.confidence ?? page?.confidence ?? raw.confidence ?? .8 }];
       }
     }
+    // Only explicit HAB Effective Date labels belong to this field. Prior dates
+    // and signer events are separate facts; never search for arbitrary dates.
+    if (this.documentType === "HAB_APPLICATION" || this.documentType === "HAB_QUOTE") {
+      const candidates = (raw.pages?.length ? raw.pages : [{ page: 1, text }]).flatMap(page => {
+        const pageText = page.text ?? "";
+        const separator = strictApplication ? "[ \\t]*[:#][ \\t]*" : "(?:[ \\t]*[:#-][ \\t]*|[ \\t]+|[ \\t]*\\n[ \\t]*)";
+        return [...pageText.matchAll(new RegExp(`(?:^|\\n)[ \\t]*Effective Date${separator}([^\\n\\r]+)`, "gim"))].map(match => {
+          const value = match[1].trim();
+          const block = page.blocks?.find(block => block.text.includes(match[0].trim()));
+          return { value, normalized: habCalendarDate(value),
+            evidence: { page: page.pageNumber ?? page.page ?? 1, text: value,
+              boundingBox: block?.boundingBox, confidence: block?.confidence ?? page.confidence ?? raw.confidence ?? .8 } };
+        });
+      });
+      if (candidates.length) {
+        fieldEvidence.effectiveDate = candidates.map(candidate => candidate.evidence);
+        const values = [...new Set(candidates.map(candidate => candidate.normalized ?? candidate.value))];
+        if (values.length > 1) {
+          delete data.effectiveDate;
+          rejected.push({ code: "DATE_CONFLICT", field: "effectiveDate", severity: "high",
+            message: `Conflicting Effective Date values: ${[...new Set(candidates.map(candidate => candidate.value))].join(" / ")}. Review the original sources; no date selected.` });
+        } else if (candidates.every(candidate => candidate.normalized)) {
+          data.effectiveDate = values[0];
+        }
+      }
+    }
     // Step 5B-01: even the non-Applied AUTO_QUOTE fallback must use explicit
     // labels and a physical-page proof, never the generic "Quote"/"Submission" alias.
     if (this.documentType === "AUTO_QUOTE") {
@@ -246,6 +292,31 @@ abstract class KeyValueParser implements DocumentParser<Record<string, unknown>>
       if (quote.value !== undefined) data.quoteNumber = quote.value;
       if (quote.evidence.length) fieldEvidence.quoteNumber = quote.evidence;
       rejected.push(...quote.warnings);
+    }
+    const mortgageEntities: NonNullable<ParsedSource["entities"]> = [];
+    if (this.documentType === "HAB_QUOTE" || this.documentType === "HAB_APPLICATION") {
+      // Inline fallback is intentionally section-local. A policy-level first
+      // occurrence or a count on a different page cannot verify this address.
+      delete data.numberOfMortgages;
+      delete fieldEvidence.numberOfMortgages;
+      for (const page of raw.pages ?? []) {
+        const lines = (page.text ?? "").split(/\r?\n/);
+        const risks = lines.filter(line => /^\s*(?:Risk Address|Property Address)\b/i.test(line));
+        const counts = lines.filter(line => /^\s*Number of Mortgages\b/i.test(line));
+        if (risks.length !== 1) continue;
+        const risk = risks[0].match(/^\s*(?:Risk Address|Property Address)[ \t]*:[ \t]*(\S.*?)\s*$/i)?.[1];
+        const count = counts.length === 1 ? counts[0].match(/^\s*Number of Mortgages[ \t]*:[ \t]*(\d{1,2})[ \t]*$/i)?.[1] : undefined;
+        if (risk === undefined || !/\d/.test(risk) || !/[A-Z]/i.test(risk)) continue;
+        const pageNumber = page.pageNumber ?? page.page;
+        const evidence = (line: string, value: string) => {
+          const block = page.blocks?.find(b => b.text.trim() === line.trim());
+          return [{ page: pageNumber, text: value, boundingBox: block?.boundingBox,
+            confidence: block?.confidence ?? page.confidence ?? raw.confidence ?? .8 }];
+        };
+        mortgageEntities.push({ id: 'hab-inline-mortgage-p'+pageNumber, kind: 'PROPERTY',
+          label: 'Mortgage count at '+risk, data: { riskAddress: risk, ...(count !== undefined ? { numberOfMortgages: Number(count) } : {}) },
+          fieldEvidence: { riskAddress: evidence(risks[0],risk), ...(count !== undefined ? { numberOfMortgages: evidence(counts[0],count) } : {}) }, warnings: [] });
+      }
     }
     const noText = !text.trim();
     const warnings: ExtractionWarning[] = noText ? [{ code: "EXTRACTION_PROVIDER_REQUIRED", message: "This PDF/image requires a configured text/OCR provider or manual entry.", severity: "medium" }] : [];
@@ -258,7 +329,7 @@ abstract class KeyValueParser implements DocumentParser<Record<string, unknown>>
       if (criticalFields.has(field) && confidence < CRITICAL_FIELD_CONFIDENCE) warnings.push({ code: field === "vin" ? "VIN_REVIEW_REQUIRED" : "CRITICAL_FIELD_REVIEW_REQUIRED", message: `${field} extraction confidence is below 90%; broker review is required.`, field, severity: "high" });
     }
     if (raw.metadata?.rotationReviewRequired) warnings.push({ code: "ROTATION_REVIEW_REQUIRED", message: "Document orientation could not be confirmed; review OCR output.", severity: "medium" });
-    return { documentId: String(raw.metadata?.fileId ?? context?.fileName ?? crypto.randomUUID()), documentType: this.documentType, parsedAt: new Date().toISOString(), confidence: noText ? .2 : raw.confidence ?? .8, data, warnings, fieldEvidence, ...(strictApplication?{layoutVersion:1}:{}) };
+    return { documentId: String(raw.metadata?.fileId ?? context?.fileName ?? crypto.randomUUID()), documentType: this.documentType, parsedAt: new Date().toISOString(), confidence: noText ? .2 : raw.confidence ?? .8, data, warnings, fieldEvidence, ...(mortgageEntities.length ? { entities: mortgageEntities } : {}), ...(strictApplication?{layoutVersion:1}:{}) };
   }
 }
 

@@ -71,11 +71,13 @@ test("Broker confirms each section once; whole reviewed snapshot verifies",()=>{
    {submissionDate:"2026-10-22"}),[]);
  assert.equal(snapshot.sections.length,7);
 });
-test("same report is valid on day 30 but expires on day 31",()=>{
+test("new-business MVR age is reviewed against effective date, not a hard submission-age gate",()=>{
  const review=createBrokerReview(caseFixture(),options());
  assert.equal(sectionIssues(review,"history","2026-10-22").length,0);
- assert.ok(sectionIssues(review,"history","2026-10-23")
-   .some(x=>x.includes("older than 30 days")));
+ assert.equal(sectionIssues(review,"history","2026-10-23").some(x=>x.includes("report:mvr:")&&x.includes("older than 30 days")),false);
+ assert(sectionIssues(review,"history","2026-10-23").some(x=>x.includes("report:dash:")&&x.includes("older than 30 days")),"DASH policy is unchanged");
+ review.fields.find(field=>field.id==="report:mvr:d1.pulledDate").value="2026-02-30";
+ assert(sectionIssues(review,"history","2026-10-23").some(issue=>issue.includes("report:mvr:")&&issue.includes("Invalid date")),"MVR format validation remains");
 });
 test("confirmed source change invalidates sections; old snapshot cannot be passed as current",()=>{
  let review=confirmAll(createBrokerReview(caseFixture(),options()));

@@ -90,6 +90,7 @@ export interface FieldSourceValue {
 }
 
 export interface FieldSource {
+  comparisonRiskAddress?: string;
   canonicalField?: string;
   subjectType?: string;
   subjectId?: string;
@@ -411,6 +412,7 @@ export interface Alert {
   message: string;
   field?: string;
   sourceValues?: FieldSourceValue[];
+  showSourceLinks?: boolean;
   resolved: boolean;
 }
 
@@ -560,6 +562,9 @@ export interface InsuranceCase {
   intake_discount_review?: import("./intake-support-evidence.ts").DiscountSelectionReview;
   /** Manually confirmed quote/coverage facts needed to emit non-blocking yellow warnings. */
   intake_warning_facts?: import("./intake-support-evidence.ts").IntakeWarningFacts;
+  /** Server-verified actual source dates for local Key-in review, not bind authority. */
+  keyin_date_evidence?: import("./keyin-date-review.ts").KeyInDateEvidence[];
+  same_day_signature_override?: import("./keyin-date-review.ts").SameDaySignatureOverride;
   field_sources: FieldSource[];
   documents: CaseDocument[];
   alerts: Alert[];

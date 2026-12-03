@@ -121,6 +121,17 @@ function parseCsioHome(page: IndexedPage, result: ParsedSource) {
     }
     for(const unsafe of ['smokeFree','ownerOccupied','dogExposure','swimmingPool','vacant','claimsReported']) yesNoUnproven(property,unsafe,page);
   }
+  // Accept only an explicit count on the same row as the label, within this
+  // property's single risk section. Blank, checkbox and multi-cell rows are not zero.
+  if(property.data.riskAddress&&riskTitle){
+    const labels=find(page,/^Number of Mortgages:?$/i,0,width,riskTitle.box.y,page.height);
+    if(labels.length===1){
+      const label=labels[0],left=label.box.x+label.box.width;
+      const row=page.cells.filter(c=>c!==label&&c.box.x>=left+2&&c.box.x<=left+85&&Math.abs(c.box.y-label.box.y)<=3);
+      if(row.length===1&&/^\d{1,2}$/.test(row[0].text))
+        record(property,'numberOfMortgages',Number(row[0].text),row,page);
+    }
+  }
   if(Object.keys(property.data).length||Object.keys(property.fieldEvidence).length)result.entities!.push(property);
 }
 
@@ -164,9 +175,12 @@ function parseOafOne(page: IndexedPage,result:ParsedSource){
       c.box.y>described.box.y && c.box.y<(vinHead?.box.y??described.box.y+70)).sort((a,b)=>a.box.y-b.box.y);
     for(const [index,row] of vinRows.entries()){
       const ordinal=Number(row.text.replace('.',''));
-      const letters=page.cells.filter(c=>c.box.y>=row.box.y-3.2&&c.box.y<=row.box.y+3.2&&c.box.x>=w*.065&&c.box.x<w*.28&&/^[A-HJ-NPR-Z0-9]$/i.test(c.text)).sort((a,b)=>a.box.x-b.box.x);
-      const grouped=letters.length?joinCells(letters):undefined;
-      const vin=grouped&&validVin(letters.map(c=>c.text).join(''));
+      const cells=page.cells.filter(c=>Math.abs(c.box.y-row.box.y)<=3.2&&c.box.x>=w*.065&&c.box.x+c.box.width<=w*.28&&/^[A-HJ-NPR-Z0-9](?:\s*[A-HJ-NPR-Z0-9])*$/i.test(c.text)).sort((a,b)=>a.box.x-b.box.x);
+      // PDF engines may return the whole VIN, adjacent spans, or one cell per glyph.
+      // Never concatenate overlapping cells or take a 17-character substring.
+      const grouped=cells.length&&cells.every((c,i)=>!i||c.box.x>=cells[i-1].box.x+cells[i-1].box.width-.5)
+        ?joinCells(cells):undefined;
+      const vin=grouped&&validVin(grouped.text);
       const describedRow=descriptionRows.find(r=>Number(r.text.replace('.',''))===ordinal);
       const info=describedRow? page.cells.filter(c=>Math.abs(c.box.y-describedRow.box.y)<3.1):[];
       if(!vin){

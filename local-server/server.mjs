@@ -1,3 +1,4 @@
+import {reviewKeyInDates} from "../lib/keyin-date-review.ts";
 import http from "node:http";
 import { readFileSync } from "node:fs";
 import { spawn } from "node:child_process";
@@ -5,8 +6,12 @@ import { openDatabase, migrateSourceHashBaselines, migrateLogicalDocuments } fro
 import { resolveDataPaths } from "./paths.mjs";
 import { LocalRepositories } from "./repositories.mjs";
 import { SubmissionPilotService } from "./submission-service.mjs";
+import {previewNewApps,exportNewApps} from "./newapps-export.mjs";
+import { listInboxRecovery } from "./inbox-recovery-view.mjs";
+import { retryInboxImport } from "./inbox-retry.mjs";
+import { previewInboxDiscard, discardInboxImport } from "./inbox-discard.mjs";
 import { ocrSpaceHealth, requestOcrSpace } from "./ocr-space.mjs";
-import { localOcrHealth, requestLocalTesseract } from "./local-tesseract.mjs"; // Step 5B-03
+import { selectedLocalOcrHealth, requestSelectedLocalOcr } from "./local-ocr.mjs"; // Step 5B-03
 import { loadLocalEnvironment } from "./env-loader.mjs";
 import { localAllowedOrigins } from "./origins.mjs";
 import { BrokerReviewService } from "./broker-review-integration.mjs"; // STEP2_BROKER_REVIEW_IMPORT
@@ -26,7 +31,8 @@ const repositories = new LocalRepositories(db, paths);
 const pilot = new SubmissionPilotService(db, paths, repositories);
 const brokerReview = new BrokerReviewService(db, repositories); // STEP2_BROKER_REVIEW_SERVICE
 const brokerOnly = process.env.BROKERDESK_MODE === "broker";
-repositories.cleanTemp();
+// Unknown temp entries can contain interrupted-import originals. Preserve on startup.
+// Explicit cleanup remains a separate user action with its existing scope.
 const host = "127.0.0.1";
 const port = Number(process.env.BROKERDESK_LOCAL_API_PORT || 47831);
 const allowedOrigins = localAllowedOrigins();
@@ -57,11 +63,11 @@ export const server = http.createServer(async (request, response) => {
       return sendJson(response, request, 200, { cases, selected, documents, notes });
     }
     if (request.method === "GET" && url.pathname === "/local-ocr/health")
-      return sendJson(response,request,200,await localOcrHealth());
+      return sendJson(response,request,200,await selectedLocalOcrHealth());
     if (request.method === "POST" && url.pathname === "/local-ocr") {
       const form=await readForm(request);
       const file=form.get("file");
-      try { return sendJson(response,request,200,await requestLocalTesseract(file)); }
+      try { return sendJson(response,request,200,await requestSelectedLocalOcr(file)); }
       catch(error) { return sendJson(response,request,error.status||502,
         {error:error.message,code:error.code||"OCR_LOCAL_FAILED"}); }
     }
@@ -97,6 +103,17 @@ export const server = http.createServer(async (request, response) => {
         throw error;
       }
     }
+    const newApps=url.pathname.match(/^\/cases\/([A-Za-z0-9_-]+)\/newapps-export(?:\/(zip))?$/);
+    if(newApps){
+      if(!brokerOnly)return sendJson(response,request,403,{error:"NewApps preparation requires Broker mode."});
+      if(request.method==="GET"&&!newApps[2])return sendJson(response,request,200,previewNewApps(repositories,newApps[1]));
+      if(request.method==="POST"&&newApps[2]==="zip"){
+        const {filename,archive}=exportNewApps(repositories,newApps[1],await readJson(request));
+        response.writeHead(200,headers(request,{"Content-Type":"application/zip","Content-Length":archive.length,"Content-Disposition":'attachment; filename="'+filename+'"',"Access-Control-Expose-Headers":"Content-Disposition"}));
+        return response.end(archive);
+      }
+      return sendJson(response,request,405,{error:"Unsupported NewApps preparation action."});
+    }
     const preflight = url.pathname.match(/^\/cases\/([A-Za-z0-9_-]+)\/preflight$/);
     if (preflight && request.method === "GET")
       return sendJson(response, request, 200, pilot.preflight(preflight[1]));
@@ -122,6 +139,13 @@ export const server = http.createServer(async (request, response) => {
     const reviewDiscounts = url.pathname.match(/^\/cases\/([A-Za-z0-9_-]+)\/discount-review$/);
     if (reviewDiscounts && request.method === "POST") return sendJson(response,request,200,
       repositories.saveIntakeDiscountReview(reviewDiscounts[1],await readJson(request)));
+    const dateReviewRoute=url.pathname.match(/^\/cases\/([A-Za-z0-9_-]+)\/keyin-date-(review|evidence)$/);
+    if(dateReviewRoute&&request.method==="GET"&&dateReviewRoute[2]==="review") {
+      const item=repositories.getCase(dateReviewRoute[1]);
+      return sendJson(response,request,item?200:404,item?reviewKeyInDates(item,repositories.listDocuments(item.case_id)):{error:"Case not found"});
+    }
+    if(dateReviewRoute&&request.method==="POST"&&dateReviewRoute[2]==="evidence")return sendJson(response,request,200,
+      repositories.saveKeyInDateEvidence(dateReviewRoute[1],await readJson(request)));
     const reviewWarningFacts = url.pathname.match(/^\/cases\/([A-Za-z0-9_-]+)\/warning-facts$/);
     if (reviewWarningFacts && request.method === "POST") return sendJson(response,request,200,
       repositories.saveIntakeWarningFacts(reviewWarningFacts[1],await readJson(request)));
@@ -133,6 +157,29 @@ export const server = http.createServer(async (request, response) => {
       const archive = await readBody(request, 50 * 1024 * 1024);
       const filename = url.searchParams.get("filename") || "submission.bdzip";
       return sendJson(response, request, 201, pilot.importArchive(archive, filename));
+    }
+    const recoveryDiscard = url.pathname.match(/^\/inbox\/interrupted-imports\/([A-Za-z0-9_-]+)\/discard$/);
+    if (recoveryDiscard && ["GET","POST"].includes(request.method)) {
+      if (brokerOnly) return sendJson(response, request, 403, { error: "Recovery discard requires Auditor mode." });
+      pilot.assertAuditor(pilot.pilotAuditor);
+      if (request.method === "GET") return sendJson(response, request, 200, previewInboxDiscard(pilot, recoveryDiscard[1]));
+      const confirmation = JSON.parse((await readBody(request, 16 * 1024)).toString("utf8"));
+      pilot.assertAuditor(pilot.pilotAuditor);
+      return sendJson(response, request, 200, discardInboxImport(pilot, recoveryDiscard[1], confirmation));
+    }
+    const recoveryRetry = url.pathname.match(/^\/inbox\/interrupted-imports\/([A-Za-z0-9_-]+)\/retry$/);
+    if (recoveryRetry && request.method === "POST") {
+      if (brokerOnly) return sendJson(response, request, 403, { error: "Recovery retry requires Auditor mode." });
+      pilot.assertAuditor(pilot.pilotAuditor);
+      const archive = await readBody(request, 50 * 1024 * 1024);
+      pilot.assertAuditor(pilot.pilotAuditor);
+      const filename = url.searchParams.get("filename") || "submission.bdzip";
+      return sendJson(response, request, 201, retryInboxImport(pilot, recoveryRetry[1], archive, filename));
+    }
+    if (request.method === "GET" && url.pathname === "/inbox/interrupted-imports") {
+      if (brokerOnly) return sendJson(response, request, 403, { error: "Recovery status requires Auditor mode." });
+      pilot.assertAuditor(pilot.pilotAuditor);
+      return sendJson(response, request, 200, listInboxRecovery(pilot));
     }
     if (request.method === "GET" && url.pathname === "/inbox") {
       if (brokerOnly) return sendJson(response, request, 403, { error: "Inbox is not available in Broker mode." });
@@ -171,7 +218,7 @@ export const server = http.createServer(async (request, response) => {
     const documentFile = url.pathname.match(/^\/documents\/([A-Za-z0-9_-]+)\/file$/);
     if (documentFile && request.method === "GET") { const item = repositories.documentPath(documentFile[1]); if (!item) return sendJson(response, request, 404, { error: "Document not found" }); const bytes = readFileSync(item.path); response.writeHead(200, headers(request, { "Content-Type": item.row.mime_type, "Content-Length": bytes.length, "Content-Disposition": `inline; filename*=UTF-8''${encodeURIComponent(item.row.stored_filename)}` })); return response.end(bytes); }
     const documentReplace = url.pathname.match(/^\/documents\/([A-Za-z0-9_-]+)\/replace$/);
-    if (documentReplace && request.method === "POST") { const old = repositories.getDocument(documentReplace[1]); if (!old) return sendJson(response, request, 404, { error: "Document not found" }); const form = await readForm(request); const file = form.get("file"); const record = JSON.parse(String(form.get("record") || "{}")); if (!(file instanceof File)) throw Object.assign(new Error("File is required"), { status: 400 }); repositories.saveDocument(old.case_id, record, Buffer.from(await file.arrayBuffer()), file.name, "REPLACE_DOCUMENT", old.id); return sendJson(response, request, 201, record); }
+    if (documentReplace && request.method === "POST") { const old = repositories.getDocument(documentReplace[1]); if (!old) return sendJson(response, request, 404, { error: "Document not found" }); const form = await readForm(request); const file = form.get("file"); const record = JSON.parse(String(form.get("record") || "{}")); if (!(file instanceof File)) throw Object.assign(new Error("File is required"), { status: 400 }); const saved = repositories.saveDocument(old.case_id, record, Buffer.from(await file.arrayBuffer()), file.name, "REPLACE_DOCUMENT", old.id); return sendJson(response, request, 201, saved); }
     if (request.method === "GET" && url.pathname === "/settings/storage") return sendJson(response, request, 200, repositories.stats());
     if (request.method === "POST" && url.pathname === "/settings/backup") return sendJson(response, request, 201, repositories.exportBackup());
     if (request.method === "POST" && url.pathname === "/settings/clean-temp") return sendJson(response, request, 200, repositories.cleanTemp());

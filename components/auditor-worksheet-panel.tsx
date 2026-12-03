@@ -20,6 +20,7 @@ const STATUS:Record<WorksheetStatus,string>={
 };
 export function AuditorWorksheetPanel({data,records}:{data:InsuranceCase;records:UploadedDocumentRecord[]}){
   const sheet=useMemo(()=>buildAuditorWorksheet(data,records),[data,records]);
+  const homeTitle=data.case_type==="new_condo"?"New Condo":data.case_type==="new_tenant"?"New Tenant":"New Home";
   const [filter,setFilter]=useState<"all"|"attention">("all");
   const [search,setSearch]=useState("");
   const [copied,setCopied]=useState(false);
@@ -63,7 +64,7 @@ export function AuditorWorksheetPanel({data,records}:{data:InsuranceCase;records
     <header className="auditor-worksheet-head">
       <div>
         <p className="eyebrow">Auditor only · Source-to-field worksheet</p>
-        <h2>{sheet.kind==="new-auto"?"New Auto":sheet.kind==="new-home"?"New Home":
+        <h2>{sheet.kind==="new-auto"?"New Auto":sheet.kind==="new-home"?homeTitle:
           sheet.kind==="auto-change"?"Auto Policy Change":"Home Policy Change"} — Key-in data</h2>
         <p>Values are organized from imported Case data and active parsed source sections.
           This is not an insurer portal, and no value is assumed verified merely because OCR found it.</p>

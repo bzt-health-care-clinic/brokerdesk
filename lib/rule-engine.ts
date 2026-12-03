@@ -1,3 +1,5 @@
+import {opcf43UsedVehicleStops} from "./intake-support-evidence.ts";
+import {reviewKeyInDates, type KeyInDateReview} from "./keyin-date-review.ts";
 import { assessClaims, type ClaimAssessment } from "./claim-assessment.ts";
 export { partitionClaims } from "./claim-assessment.ts";
 import type {
@@ -222,7 +224,17 @@ export function checkDocuments(data: InsuranceCase): Alert[] {
 }
 
 export function runRules(data: InsuranceCase, config: RuleConfig = DEFAULT_RULE_CONFIG, claimReview: ClaimAssessment = assessClaims(data, config)): Alert[] {
-  const evidenceAlerts: Alert[] = data.field_sources.filter(field => field.status === "conflict" || field.associationReview || field.evidenceReview).map(field => ({ id: `evidence-${field.field}`, code: field.status === "conflict" ? "SOURCE_CONFLICT" : "EVIDENCE_REVIEW", severity: field.status === "conflict" ? "high" : "medium", message: `${field.canonicalField ?? field.field}: ${field.associationReview ? "subject association not confirmed" : field.evidenceReview ? "supporting evidence changed or withdrawn; broker decision retained for review" : "conflicting active sources"}.`, field: field.field, sourceValues: field.values, resolved: false }));
+  const evidenceAlerts: Alert[] = data.field_sources.filter(field => !field.comparisonRiskAddress && (field.status === "conflict" || field.associationReview || field.evidenceReview)).map(field => ({ id: `evidence-${field.field}`, code: field.status === "conflict" ? "SOURCE_CONFLICT" : "EVIDENCE_REVIEW", severity: field.status === "conflict" ? "high" : "medium", message: `${field.canonicalField ?? field.field}: ${field.associationReview ? "subject association not confirmed" : field.evidenceReview ? "supporting evidence changed or withdrawn; broker decision retained for review" : "conflicting active sources"}.`, field: field.field, sourceValues: field.values, resolved: false }));
+  for (const field of data.field_sources.filter(f => f.comparisonRiskAddress)) {
+    const conflict = field.status === "conflict";
+    if (!conflict && field.status !== "missing" && !field.evidenceReview) continue;
+    const reason = conflict ? "Quote and signed application mortgage counts conflict, or a source reports multiple counts"
+      : field.status === "missing" ? "Mortgage count is missing from the Quote or signed application"
+      : "Mortgage count evidence needs review";
+    evidenceAlerts.push({ id: `evidence-${field.field}`, code: conflict ? "SOURCE_CONFLICT" : "EVIDENCE_REVIEW",
+      severity: conflict ? "high" : "medium", message: `${field.comparisonRiskAddress}: ${reason}.`,
+      sourceValues: field.values, showSourceLinks: true, resolved: false });
+  }
   evidenceAlerts.push(...(data.provenanceWarnings ?? []).map((message, index): Alert => ({ id: `provenance-${index}`, code: "EVIDENCE_REVIEW", severity: "medium", message, resolved: false })));
   if (isPolicyChange(data)) return [...runPolicyChangeRules(data), ...checkCoverage(data), ...checkPremium(data, config), ...evidenceAlerts];
   return [
@@ -246,13 +258,15 @@ export function runRules(data: InsuranceCase, config: RuleConfig = DEFAULT_RULE_
   ];
 }
 
-export function deriveStatus(data: InsuranceCase, alerts: Alert[]): InsuranceCase["status"] {
+export function deriveStatus(data: InsuranceCase, alerts: Alert[], dates:KeyInDateReview=reviewKeyInDates(data)): InsuranceCase["status"] {
   if (data.status === "keyed" || data.status === "incomplete" || data.status === "on_hold") return data.status;
   const unresolved = alerts.filter((item) => !item.resolved);
+  if(opcf43UsedVehicleStops(data).length)return "needs_confirmation";
   if (!data.signed || unresolved.some((item) => item.code === "OWNERSHIP_MISSING" || item.code === "SUPPORTING_DOCUMENT_MISSING")) return "missing_documents";
   if (data.uw_referral_pending) return "refer_uw";
   if (unresolved.some((item) => item.severity === "high")) return "needs_confirmation";
   if (unresolved.length > 0) return "needs_confirmation";
+  if(dates.applicable&&!dates.can_continue)return "needs_confirmation";
   return "ready_to_key_in";
 }
 
