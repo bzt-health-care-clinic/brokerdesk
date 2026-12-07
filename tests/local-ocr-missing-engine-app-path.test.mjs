@@ -19,7 +19,7 @@ async function api(root) {
   const socket=createServer();await new Promise(done=>socket.listen(0,'127.0.0.1',done));
   const port=socket.address().port;await new Promise(done=>socket.close(done));
   const origin='http://127.0.0.1:'+port;
-  const child=spawn(process.execPath,['local-server/server.mjs'],{cwd:process.cwd(),windowsHide:true,stdio:['ignore','pipe','pipe'],env:{...process.env,BROKERDESK_DATA_DIR:root,BROKERDESK_LOCAL_API_PORT:String(port),BROKERDESK_MODE:'broker',BROKERDESK_REVIEWED_KEYIN_V04:'0'}});
+  const child=spawn(process.execPath,['local-server/server.mjs'],{cwd:process.cwd(),windowsHide:true,stdio:['ignore','pipe','pipe'],env:{...process.env,BROKERDESK_LOCAL_OCR_PROVIDER:'rapidocr_onnx',BROKERDESK_RAPIDOCR_PYTHON:'',BROKERDESK_RAPIDOCR_MODELS:'',BROKERDESK_DATA_DIR:root,BROKERDESK_LOCAL_API_PORT:String(port),BROKERDESK_MODE:'broker',BROKERDESK_REVIEWED_KEYIN_V04:'0'}});
   let log='';child.stdout.on('data',b=>log+=b);child.stderr.on('data',b=>log+=b);
   const closed=once(child,'close');
   for(let n=0;n<100;n++){
@@ -36,8 +36,8 @@ test('saved synthetic scan stays NEEDS_REVIEW through real upload/analyze/OCR HT
     app=await api(root);
     const transport=new HttpLocalTesseractTransport(app.origin+'/local-ocr');
     const health=await transport.health();
-    if(health.state==='ONLINE'){t.skip('Missing-engine regression not applicable; run mandatory real-engine smoke instead');return;}
-    assert.equal(health.state,'NOT_CONFIGURED');assert.equal(health.provider,'local_tesseract');
+    // Deliberately missing process-local configuration, independent of installed engines.
+    assert.equal(health.state,'NOT_CONFIGURED');assert.equal(health.provider,'rapidocr_onnx');
     const item=createBlankHabCase();item.insured.name='SYNTHETIC OCR ONLY';
     await json(await fetch(app.origin+'/cases',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({case:item})}),201);
     const bytes=readFileSync('tests/fixtures/p0-v1/scan.pdf'),gold=JSON.parse(readFileSync('tests/fixtures/p0-v1/scan.gold.json'));
@@ -59,7 +59,7 @@ test('saved synthetic scan stays NEEDS_REVIEW through real upload/analyze/OCR HT
     const paths=resolveDataPaths({BROKERDESK_DATA_DIR:root});db=openDatabase(paths.database);const repo=new LocalRepositories(db,paths),reopened=repo.listDocuments(item.case_id)[0];
     assert.equal(reopened.state,'NEEDS_REVIEW');assert.equal(reopened.packagePages[0].pageOcrStatus,'NEEDS_OCR');assert.equal(reopened.sourceHash,sha);assert.deepEqual(readFileSync(repo.documentPath(uploaded.id).path),bytes);
     assert.equal(repo.getCase(item.case_id).status,'new');assert.equal(repo.getCase(item.case_id).signed,false);
-    console.log('BLOCKED real recognition: Tesseract 5 + eng NOT_CONFIGURED; PASS upload/render/OCR-unavailable/persist/reopen, physical page 1, original SHA preserved, no verified evidence or state upgrade');
+    console.log('PASS deliberately unconfigured RapidOCR; upload/render/OCR-unavailable/persist/reopen, physical page 1, original SHA preserved, no verified evidence or state upgrade');
   }finally{
     await app?.close();db?.close();assert.equal(dirname(root),realpathSync(tmpdir()));assert(root.split(/[\\/]/).at(-1).startsWith('brokerdesk-ocr-apppath-'));rmSync(root,{recursive:true,force:true});
   }

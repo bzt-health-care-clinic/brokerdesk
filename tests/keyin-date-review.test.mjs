@@ -381,3 +381,13 @@ test("Intact date panel presents a hard STOP without an override control; other-
   const other={...item,policy:{...item.policy,company:"Pembridge"}};other.keyin_date_evidence=item.keyin_date_evidence.map(row=>({...row,policy_identity:datePolicyIdentity(other)}));
   assert(render(other).includes("Override same-day signature warning"));assert.equal(f.repo.getCase(f.id).status,"new");
 });
+
+for(const type of ["AUTO","HAB","CONDO","TENANT"])test(type+" canonical Intact full company name obeys shared completion and server gates",t=>{
+ const f=fixture(t,type),current=f.repo.getCase(f.id);current.policy.company="  Intact Insurance Company  ";f.repo.upsertCase({case:current});
+ if(type==="AUTO"){supportAuto(f);f.confirm("mvr","2026-11-30","D-1");f.confirm("mvr","2026-11-30","D-2");}
+ f.confirm("signature",effective);f.confirm("quote","2026-11-30");
+ const item=f.reopen(),records=f.repo.listDocuments(f.id),review=reviewKeyInDates(item,records);
+ assert.equal(review.findings[0].status,"STOP");assert(!review.can_continue);
+ assert(keyInCompletionBlockers(item,records).some(s=>s.includes("INTACT SAME-DAY")));
+ for(const status of ["ready_to_key_in","keyed"])assert.throws(()=>f.repo.upsertCase({case:{...item,status}}),/INTACT SAME-DAY/);
+});

@@ -1,11 +1,18 @@
 # Synthetic development saved-PDF action
 
-The ingestion panel now has a separate **Re-extract from saved PDF** action.
-**Reparse saved text (local)** keeps its existing cached-text parser/persistence
-handler, and OCR keeps its existing controls and transport. The new action never
-calls repository.update, imports PDF bytes in the browser, adopts parsedSources,
-or changes Case state. The disabled control explains that the isolated synthetic
-development setup is required.
+The current application uses **Open**, **Re-read file**, **Replace** and **More**.
+The former separate Re-extract and cached-text Reparse buttons are absent.
+Standalone component/controller tests for the protected development adapter are
+internal coverage and do not establish a mounted application action.
+
+Run the current application-control check without an external browser package:
+
+    node --experimental-transform-types tests/p0-v1-f3b2b-launcher.browser.mjs
+
+It uses installed Windows Edge headlessly and the exact disposable launcher
+below. It verifies real saved-PDF rereading, unchanged original bytes, physical
+page 1, unchanged Case signing/status, and orderly shutdown. Visible desktop,
+native picker and commercial templates are separate verification.
 
 ## Explicit isolation
 
@@ -18,7 +25,7 @@ node --experimental-transform-types scripts/run-synthetic-saved-pdf.mjs --enable
 ```
 
 This creates a NEW disposable synthetic temporary directory and database, seeds
-only the checked-in benign application PDF, and launches the ordinary local API
+only a source-authored benign synthetic application PDF, and launches the ordinary local API
 against that same directory. It does not accept an existing database, repository,
 API or storage path. The frontend API URL is always the newly owned local API;
 no default/live API is selected. The frontend is bound explicitly to 127.0.0.1,

@@ -10,9 +10,21 @@ No customer documents, databases, models, installed runtimes, machine OCR config
 
 Generate the P0 synthetic PDFs and expected JSON locally before the related tests:
 
-    node --experimental-transform-types --disable-warning=ExperimentalWarning tests/helpers/generate-p0-v1.mjs
+    npm run test:fixtures
 
-Generated PDFs and gold JSON are test data, not part of this source delivery. Some older browser/Ownership tests additionally require the separately held, explicitly synthetic asset pack. Missing assets must be reported as prerequisites, not passing tests. Real RapidOCR tests also require separately approved pinned runtime/models and process/user configuration; no recognition-time downloads are introduced.
+This prepares P0 PDFs/gold, a separately identified six-page DASH replacement, two OCR PNGs, and all eight A-E browser inputs. They are authored from fictional source text and independent expected semantics, never from parser output or unidentified PDFs. Original archive byte identity is not claimed. Generated assets stay ignored and are not part of the source delivery.
+
+Run the text-layer contract with:
+
+    node --experimental-transform-types tests/searchable-pdf-fixtures.ts
+
+Run all five headless Windows browser scenarios with:
+
+    node --experimental-transform-types tests/browser-acceptance.mjs
+
+The harness starts the ordinary local launcher against fresh isolated storage and requires real RapidOCR. Positive OCR is never stubbed; the declared provider-failure scenario alone uses a fixed failure response. Explicit --scenario=A through --scenario=E selects a focused rerun and is recorded in its report. Default execution includes all five.
+
+See [OCR CI prerequisites](OCR-CI-PREREQUISITES.md) for the generic Windows dependency hash lock, pinned models and the remaining hosted-runner provisioning decision. The application performs no recognition-time provisioning or downloads.
 
 ## Evidence and limits
 

@@ -1,4 +1,5 @@
 "use client";
+import { CaseNoteWriter } from "@/lib/case-note-writer";
 
 import {KeyInDatePanel} from "@/components/keyin-date-panel";
 import {opcf43UsedVehicleStops} from "@/lib/intake-support-evidence";
@@ -94,12 +95,13 @@ export default function Home() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [storageStats, setStorageStats] = useState<StorageStats | null>(null);
   const [storageMessage, setStorageMessage] = useState("");
+  const noteWriter = useRef(new CaseNoteWriter((id,type,text)=>localRepositories.notes.save(id,type,text)));
+  const switchingCaseRef = useRef(false);
   const readyRef = useRef(false);
   const loadingCaseRef = useRef(false);
   const caseOpenSequence = useRef(0);
   const activeCaseRef = useRef<string | null>(null);
   const skipNextAutosaveRef = useRef(false);
-  const skipNextNoteAutosaveRef = useRef(false);
   const creatingCaseRef = useRef(false);
   const previousStatusRef = useRef(caseData.status);
   const documentUploadRef = useRef<HTMLInputElement>(null);
@@ -187,7 +189,6 @@ export default function Home() {
   async function applyLoadedCase(selected: InsuranceCase, records: UploadedDocumentRecord[], notes: Record<string, string>, sequence: number) {
     if (sequence !== caseOpenSequence.current) return;
     skipNextAutosaveRef.current = true;
-    skipNextNoteAutosaveRef.current = true;
     const staleRecords = records.filter((record) => record.staleExtraction);
     let hydrated = reconcileDocumentsIntoCase(selected, records);
     // v7: a signed confirmation whose evidence no longer resolves against the
@@ -221,24 +222,32 @@ export default function Home() {
   }
 
   async function openSavedCase(id: string) {
+    if(switchingCaseRef.current)return;
+    switchingCaseRef.current=true;
+    try { await noteWriter.current.flush(); } catch { setSaveState("failed"); switchingCaseRef.current=false; return; }
     const sequence = ++caseOpenSequence.current;
     activeCaseRef.current = null;
     loadingCaseRef.current = true;
     skipNextAutosaveRef.current = true;
-    skipNextNoteAutosaveRef.current = true;
     setSaveState("loading");
     try {
       const [selected, records, notes] = await Promise.all([localRepositories.cases.get(id), localRepositories.documents.list(id), localRepositories.notes.get(id)]);
       await applyLoadedCase(selected, records, notes, sequence);
     } catch { if (sequence === caseOpenSequence.current) { activeCaseRef.current = selectedCaseId; setSaveState("failed"); } }
-    finally { if (sequence === caseOpenSequence.current) loadingCaseRef.current = false; }
+    finally { if (sequence === caseOpenSequence.current) loadingCaseRef.current = false; switchingCaseRef.current=false; }
   }
 
   useEffect(() => { void (async () => { const sequence = ++caseOpenSequence.current; try { loadingCaseRef.current = true; const snapshot = await localRepositories.bootstrap.load(window.localStorage.getItem("brokerdesk.lastCaseId")); if (sequence !== caseOpenSequence.current) return; setSavedCases(snapshot.cases); if (snapshot.selected) await applyLoadedCase(snapshot.selected, snapshot.documents, snapshot.notes, sequence); else { readyRef.current = false; setSelectedCaseId(null); setSaveState("saved"); } } catch { if (sequence === caseOpenSequence.current) setSaveState("failed"); } finally { if (sequence === caseOpenSequence.current) loadingCaseRef.current = false; } })(); }, []);
 
-  useEffect(() => { if (!selectedCaseId || !readyRef.current) return; if (skipNextAutosaveRef.current) { skipNextAutosaveRef.current = false; return; } if (loadingCaseRef.current) return; setSaveState("saving"); const timer = window.setTimeout(async () => { try { const persisted = { ...caseData, status }; await localRepositories.cases.save(persisted); if (previousStatusRef.current !== status && status === "ready_to_key_in") await localRepositories.cases.recordAction(caseData.case_id, "MARK_READY"); previousStatusRef.current = status; await refreshCaseList(); setSaveState("saved"); } catch { setSaveState("failed"); } }, 700); return () => window.clearTimeout(timer); }, [caseData, status, selectedCaseId]);
+  useEffect(() => { if (!selectedCaseId || !readyRef.current) return; if (skipNextAutosaveRef.current) { skipNextAutosaveRef.current = false; return; } if (loadingCaseRef.current) return; setSaveState("saving"); const timer = window.setTimeout(async () => { try { const persisted = { ...caseData, status }; if(activeCaseRef.current!==persisted.case_id)return; await localRepositories.cases.save(persisted); if (previousStatusRef.current !== status && status === "ready_to_key_in") await localRepositories.cases.recordAction(caseData.case_id, "MARK_READY"); if(activeCaseRef.current!==persisted.case_id)return; previousStatusRef.current = status; await refreshCaseList(); setSaveState("saved"); } catch { setSaveState("failed"); } }, 700); return () => window.clearTimeout(timer); }, [caseData, status, selectedCaseId]);
 
-  useEffect(() => { if (!selectedCaseId || !readyRef.current) return; if (skipNextNoteAutosaveRef.current) { skipNextNoteAutosaveRef.current = false; return; } if (loadingCaseRef.current) return; const timer = window.setTimeout(() => { void localRepositories.notes.save(caseData.case_id, noteType, note).then(() => setCaseNotes((current) => ({ ...current, [noteType]: note }))).catch(() => setSaveState("failed")); }, 700); return () => window.clearTimeout(timer); }, [note, noteType, caseData.case_id, selectedCaseId]);
+  function editNote(text:string) {
+    if(loadingCaseRef.current||activeCaseRef.current!==caseData.case_id)return;
+    setNote(text);
+    setCaseNotes(current=>({...current,[noteType]:text}));
+    const id=caseData.case_id;
+    noteWriter.current.edit(id,noteType,text,()=>{if(activeCaseRef.current===id)setSaveState("failed");});
+  }
 
   useEffect(() => { if (!readyRef.current) return; const timer = window.setTimeout(() => { void refreshCaseList(caseSearch, showArchived).catch(() => setSaveState("failed")); }, 200); return () => window.clearTimeout(timer); }, [caseSearch, showArchived]);
 
@@ -258,7 +267,7 @@ export default function Home() {
     }
   }
 
-  function importJson() {
+  async function importJson() {
     try {
       const parsed = JSON.parse(jsonText) as InsuranceCase;
       if (!parsed.case_id || !parsed.case_type || !parsed.policy || !Array.isArray(parsed.documents)) throw new Error("Case ID, case type, policy, and documents are required.");
@@ -272,8 +281,9 @@ export default function Home() {
           reason: "signed confirmations require re-verification after import",
         });
       }
-      setCaseData(imported);
-      setSelectedCaseId(imported.case_id); readyRef.current = true;
+      await noteWriter.current.flush();
+      await localRepositories.cases.save(imported);
+      await openSavedCase(imported.case_id);
       setImportError("");
       setImportOpen(false);
     } catch (error) {
@@ -310,7 +320,7 @@ export default function Home() {
       const essential = `${caseData.policy.effective_date}${vehicle ? ` ${vehicle.year} ${vehicle.make} ${vehicle.model} VIN ${vehicle.vin}` : ""}: ${caseData.policy_change?.requested_action ?? activeAlerts[0]?.code ?? "review"}.`;
       text = essential.length <= noteLimit ? essential : `${essential.slice(0, Math.max(0, noteLimit - 1))}…`;
     }
-    setNote(text);
+    editNote(text);
   }
 
   async function copyNote() {
@@ -599,7 +609,7 @@ export default function Home() {
             </label>
             <Button size="sm" variant="outline" onClick={() => resolveAlert(activeManualEvidenceField)}>Enter correct value</Button>
           </div>}
-          <div className="notes-card"><div className="notes-heading"><div><p className="eyebrow">Broker-ready</p><h2>Notes generator</h2></div><Select value={noteType} onValueChange={(value) => { setCaseNotes((current) => ({ ...current, [noteType]: note })); setNoteType(value); setNote(caseNotes[value] ?? ""); }}><SelectTrigger size="sm"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="portal">Portal note</SelectItem><SelectItem value="uw">UW note</SelectItem><SelectItem value="audit">Audit reply</SelectItem><SelectItem value="policy">Policy change</SelectItem></SelectContent></Select></div>{noteType === "portal" && <label className="limit-control">Character limit <input type="number" min="80" max="1000" value={noteLimit} onChange={(event) => setNoteLimit(Number(event.target.value))} /></label>}<Textarea value={note} onChange={(event) => setNote(event.target.value)} placeholder="Generate a concise note from this case." /><div className={`character-count ${note.length > noteLimit && noteType === "portal" ? "over" : ""}`}>Characters: {note.length} / {noteType === "portal" ? noteLimit : "—"}</div><div className="note-actions"><Button variant="outline" onClick={generateNote}>Generate</Button><Button onClick={copyNote} disabled={!note}><Clipboard /> {copied ? "Copied" : "Copy"}</Button></div></div></>}
+          <div className="notes-card"><div className="notes-heading"><div><p className="eyebrow">Broker-ready</p><h2>Notes generator</h2></div><Select value={noteType} onValueChange={(value) => { setCaseNotes((current) => ({ ...current, [noteType]: note })); setNoteType(value); setNote(caseNotes[value] ?? ""); }}><SelectTrigger size="sm"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="portal">Portal note</SelectItem><SelectItem value="uw">UW note</SelectItem><SelectItem value="audit">Audit reply</SelectItem><SelectItem value="policy">Policy change</SelectItem></SelectContent></Select></div>{noteType === "portal" && <label className="limit-control">Character limit <input type="number" min="80" max="1000" value={noteLimit} onChange={(event) => setNoteLimit(Number(event.target.value))} /></label>}<Textarea value={note} disabled={saveState==="loading"} onChange={(event) => editNote(event.target.value)} placeholder="Generate a concise note from this case." /><div className={`character-count ${note.length > noteLimit && noteType === "portal" ? "over" : ""}`}>Characters: {note.length} / {noteType === "portal" ? noteLimit : "—"}</div><div className="note-actions"><Button variant="outline" onClick={generateNote}>Generate</Button><Button onClick={copyNote} disabled={!note}><Clipboard /> {copied ? "Copied" : "Copy"}</Button></div></div></>}
         </aside>
       </div>
       <Dialog open={settingsOpen} onOpenChange={setSettingsOpen}><DialogContent><DialogHeader><DialogTitle>Local storage</DialogTitle><DialogDescription>BrokerDesk keeps its database and source files on this Windows computer.</DialogDescription></DialogHeader>{storageStats ? <div className="storage-settings"><dl><KeyValue label="Data location" value={storageStats.dataLocation} /><KeyValue label="Database" value={storageStats.database} /><KeyValue label="Documents" value={`${storageStats.documentCount} files · ${(storageStats.documentBytes / 1024 / 1024).toFixed(1)} MB`} /><KeyValue label="Cases" value={storageStats.caseCount} /><KeyValue label="Last backup" value={storageStats.lastBackupAt ?? "Never"} /></dl><div className="storage-actions"><Button variant="outline" onClick={() => void localRepositories.storage.openFolder()}><FolderOpen /> Open folder</Button><Button variant="outline" onClick={() => void navigator.clipboard.writeText(storageStats.dataLocation)}><Clipboard /> Copy path</Button><Button onClick={async () => { const result = await localRepositories.storage.exportBackup(); setStorageMessage(`Backup created: ${result.path}`); setStorageStats(await localRepositories.storage.stats()); }}><HardDrive /> Export backup</Button><Button variant="outline" disabled><Trash2 /> Clean temp (paused)</Button></div><p className="storage-message">Temporary cleanup is paused to preserve unfinished imports. Files have been kept.</p></div> : <p>Loading local storage…</p>}{storageMessage && <p className="storage-message">{storageMessage}</p>}<DialogFooter><Button variant="outline" onClick={() => setSettingsOpen(false)}>Close</Button></DialogFooter></DialogContent></Dialog>

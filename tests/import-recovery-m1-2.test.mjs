@@ -85,7 +85,10 @@ for(const failure of ["audit","transition","cleanup"]) test("final transaction r
     assert.equal(f.db.prepare("SELECT count(*) n FROM "+table).get().n,0);
   assert.equal(f.db.prepare("SELECT count(*) n FROM audit_events WHERE action='PACKAGE_IMPORTED'").get().n,0);
   assert.equal(existsSync(join(f.paths.base,"packages",f.pkg.manifest.package_id+".bdzip")),true);
-  assert(f.repo.getCase(f.recovery().reserved_case_id));
+  const pendingId=f.recovery().reserved_case_id;
+  assert(f.db.prepare("SELECT 1 FROM cases WHERE id=?").get(pendingId),"Recovery evidence Case is retained");
+  assert.equal(f.repo.getCase(pendingId),null,"Incomplete imports stay outside ordinary opening");
+  assert(!f.repo.listCases().some(row=>row.id===pendingId));
   assert.throws(()=>f.pilot.importArchive(f.pkg.archive),{status:409});
 });
 test("legacy success without recovery remains duplicate without backfill",t=>{

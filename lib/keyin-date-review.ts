@@ -1,3 +1,4 @@
+import { isIntactCarrier } from "./carrier-identity.ts";
 import type { InsuranceCase, Driver } from "./insurance-types.ts";
 import type { UploadedDocumentRecord, DocumentType } from "./extraction-types.ts";
 import { activeParsedSources } from "./active-evidence.ts";
@@ -14,7 +15,7 @@ export interface RequiredSignerDates {
 export const signerNameKey = (name:string) => name.normalize("NFKC").trim().replace(/\s+/g," ").toUpperCase();
 export interface KeyInDateEvidence extends IntakeEvidenceBinding {
   id: string; kind: KeyInDateKind; date: string; evidence_page: number; policy_identity: string;
-  driver_key?: string; driver_identity?: string; required_signers?: RequiredSignerDates;
+  auto_policy_context?: string; driver_key?: string; driver_identity?: string; required_signers?: RequiredSignerDates;
   completed_signature?: boolean; signature_audit?: boolean; signature_application?: IntakeEvidenceBinding; same_policy: true;
   verified_at: string; verified_by: string;
 }
@@ -40,6 +41,36 @@ export const datePolicyIdentity = (item:InsuranceCase) => {
   return JSON.stringify([item.case_type,item.policy?.company,item.policy?.policy_number,
     item.case_type==="new_auto"?(item.policy?.auto_quote_number||item.policy?.quote_number):(item.policy?.hab_quote_number||item.policy?.quote_number)].map(norm));
 };
+
+/** Current Auto sections establish scope. A quote number is a signal to review,
+ * never a verified effective date. Property-only cases have no MVR requirement. */
+export function autoMvrContext(item:InsuranceCase,records:UploadedDocumentRecord[]) {
+  const autoTypes:DocumentType[]=["AUTO_APPLICATION","AUTO_QUOTE"];
+  const candidates=records.flatMap(record=>(record.logicalDocuments??[])
+    .filter(section=>section.presenceStatus==="FOUND"&&autoTypes.includes(section.documentType))
+    .map(section=>({record,section})));
+  const applicable=item.case_type==="new_auto"||Boolean(item.policy?.auto_quote_number?.trim())||candidates.length>0||
+    (item.keyin_date_evidence??[]).some(row=>row.kind==="mvr"&&Boolean(row.auto_policy_context));
+  const current=candidates.filter(({record,section})=>activeBoundEvidence({
+    document_id:record.id,logical_document_id:section.id,source_sha256:record.sourceHash,
+    document_type:section.documentType,start_page:section.startPage,end_page:section.endPage
+  } as IntakeEvidenceBinding,records,autoTypes));
+  const sources=current.flatMap(({record,section})=>activeParsedSources(record)
+    .filter(source=>source.logicalDocumentId===section.id&&!source.entityId)
+    .map(source=>({source,section})));
+  const conflict=sources.some(({source})=>source.warnings?.some(w=>
+    /CONFLICT/.test(w.code)&&(!w.field||["effectiveDate","effective_date"].includes(w.field))));
+  const dates=sources.flatMap(({source,section})=>source.fieldEvidence.effectiveDate?.some(e=>
+    Number.isInteger(e.page)&&e.page!>=(section.startPage??1)&&
+    e.page!<=(section.endPage??section.startPage??1))?[String(source.data.effectiveDate??"")]:[]);
+  const distinct=[...new Set(dates)];
+  const effective=item.case_type==="new_auto"?item.policy?.effective_date??"":
+    !conflict&&distinct.length===1&&calendarDate(distinct[0])?distinct[0]:"";
+  const identity=JSON.stringify([effective,item.policy?.auto_quote_number??"",current.map(({record,section})=>
+    [record.id,record.sourceHash,section.id,section.startPage,section.endPage]).sort()]);
+  return {applicable,effective,identity,conflict:item.case_type!=="new_auto"&&(conflict||distinct.length>1)};
+}
+
 export const dateDriverKey = (driver: Driver) => String(driver.id || driver.licence_number || driver.name || "").trim();
 export const dateDriverIdentity = (driver: Driver) => JSON.stringify([driver.id??"",driver.licence_number??"",driver.name??""]);
 /** A readable licence contradiction cannot be overridden by picking a section
@@ -106,6 +137,7 @@ function dateSourceValid(item:InsuranceCase,row:KeyInDateEvidence,records:Upload
       row.document_id!==application.document_id||row.logical_document_id!==application.logical_document_id)return false;
   }
   if(row.kind==="mvr"){
+    if(item.case_type!=="new_auto"&&row.auto_policy_context!==autoMvrContext(item,records).identity)return false;
     const drivers=item.drivers.filter(d=>dateDriverKey(d)===row.driver_key);
     if(drivers.length!==1||dateDriverIdentity(drivers[0])!==row.driver_identity)return false;
     const record=records.find(r=>r.id===row.document_id);
@@ -144,12 +176,14 @@ export function dateEvidenceValid(item:InsuranceCase,row:KeyInDateEvidence,recor
 }
 export function reviewKeyInDates(item:InsuranceCase,records:UploadedDocumentRecord[]=[]):KeyInDateReview {
   if(!isDateReviewedNewBusiness(item))return {applicable:false,time_zone:KEYIN_BUSINESS_ZONE,status:"NOT_APPLICABLE",can_continue:true,findings:[]};
-  const effective=item.policy?.effective_date??"";
+  const auto=autoMvrContext(item,records);
+  const policyEffective=item.policy?.effective_date??"";
   const targets:Array<{kind:KeyInDateKind;label:string;driver?:Driver}>=[{kind:"signature",label:"Completed application signature"},{kind:"quote",label:"Quote issue date"}];
-  if(item.case_type==="new_auto") for(const [i,driver] of (item.drivers??[]).entries())
+  if(auto.applicable) for(const [i,driver] of (item.drivers??[]).entries())
     targets.push({kind:"mvr",label:"MVR pulled date - Driver "+(i+1)+" ("+(driver.name||dateDriverKey(driver)||"unidentified")+")",driver});
-  if(item.case_type==="new_auto"&&!item.drivers?.length)targets.push({kind:"mvr",label:"MVR pulled date - applicable drivers not yet identified"});
+  if(auto.applicable&&!item.drivers?.length)targets.push({kind:"mvr",label:"MVR pulled date - applicable drivers not yet identified"});
   const findings=targets.map(({kind,label,driver}):KeyInDateFinding=>{
+    const effective=kind==="mvr"?auto.effective:policyEffective;
     const id=kind+(driver?":"+dateDriverKey(driver):"");
     const rows=(item.keyin_date_evidence??[]).filter(row=>row.kind===kind&&
       (kind!=="mvr"||(driver&&row.driver_key===dateDriverKey(driver))));
@@ -168,7 +202,7 @@ export function reviewKeyInDates(item:InsuranceCase,records:UploadedDocumentReco
     const sourceConflict=(item.field_sources??[]).some(field=>
       (aliases.includes(field.canonicalField??field.field)||["effectiveDate","effective_date"].includes(field.canonicalField??field.field))&&
       field.status==="conflict"&&(!driver||!field.subjectId||field.subjectId===dateDriverKey(driver)));
-    let status:KeyInDateFinding["status"]=normalized.length>1||sourceConflict||rosterConflict||resolved.some(result=>result.status==="CONFLICT")?"CONFLICT":"UNVERIFIED";
+    let status:KeyInDateFinding["status"]=normalized.length>1||sourceConflict||rosterConflict||(kind==="mvr"&&auto.conflict)||resolved.some(result=>result.status==="CONFLICT")?"CONFLICT":"UNVERIFIED";
     let days:number|undefined;
     if(status!=="CONFLICT"&&normalized.length===1&&rows.length&&rows.every(row=>dateEvidenceValid(item,row,records))){
       ({status,days}=compareKeyInDate(kind,normalized[0]!,effective));
@@ -179,7 +213,7 @@ export function reviewKeyInDates(item:InsuranceCase,records:UploadedDocumentReco
     const dates="actual "+(actual??(rows.map(row=>row.date).join(" / ")||"UNVERIFIED"))+"; effective "+(effective||"UNVERIFIED")+"; "+(days===undefined?"day difference unavailable":days+" calendar days")+"; source: "+origin+".";
     const sameDay=kind==="signature"&&days===0&&status==="REVIEW";
     // Exact carrier names only; unrelated carriers and policy changes keep their own rules.
-    const intactStop=sameDay&&/^INTACT(?: INSURANCE)?$/.test(String(item.policy?.company??"").normalize("NFKC").trim().replace(/\s+/g," ").toUpperCase());
+    const intactStop=sameDay&&isIntactCarrier(item.policy?.company);
     if(intactStop)status="STOP";
     const override=item.same_day_signature_override;
     const acknowledged=sameDay&&!intactStop&&override?.context===sameDaySignatureContext(item)&&Boolean(override.reason&&override.verified_at&&override.verified_by);

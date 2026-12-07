@@ -95,7 +95,7 @@ for(const name of ['mixed','scan'])test(`SERVER_NO_OCR ${name}: image pages expl
 });
 
 async function dash(t){
-  const f=fixture(t),pack='tests/fixtures/browser-acceptance-20261015/BrokerDesk_Synthetic_Test_Pack/';
+  const f=fixture(t),pack='tests/fixtures/repro/';
   const name='04_dash_two_reports_text.pdf',b=readFileSync(pack+'fixtures/'+name);
   const g=JSON.parse(readFileSync(pack+'expected/expected-results.json'));
   assert.equal(sha(b),g.fixtures.find(x=>x.file==='fixtures/'+name).sha256);

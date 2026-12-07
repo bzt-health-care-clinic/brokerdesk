@@ -185,7 +185,7 @@ for (const mode of ['correct', 'missing', 'changed_with_hash', 'changed_missing_
 }
 
 async function dashRecord() {
-  const pack = 'tests/fixtures/browser-acceptance-20261015/BrokerDesk_Synthetic_Test_Pack/';
+  const pack = 'tests/fixtures/repro/';
   const expected = JSON.parse(readFileSync(pack + 'expected/expected-results.json'));
   const name = '04_dash_two_reports_text.pdf', data = readFileSync(pack + 'fixtures/' + name);
   assert.equal(sha(data), expected.fixtures.find(f => f.file === 'fixtures/' + name).sha256);

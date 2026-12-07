@@ -152,7 +152,8 @@ test("foreign Case ownership actually enters failure handler without deletion",t
   };
   const error=capture(()=>f.pilot.importArchive(f.pkg.archive));
   assert.equal(error.importFailure.code,"IMPORT_STATE_UNCERTAIN");assert.equal(deletes,0);
-  assert(f.repo.getCase(f.recovery().reserved_case_id));
+  assert(f.db.prepare("SELECT 1 FROM cases WHERE id=?").get(f.recovery().reserved_case_id));
+  assert.equal(f.repo.getCase(f.recovery().reserved_case_id),null);
   assert.equal(f.pilot.listInterruptedImports()[0].status,"UNSAFE_TO_CLEAN");
 });
 test("non ENOENT disk error becomes UNKNOWN and blocks cleanup",t=>{

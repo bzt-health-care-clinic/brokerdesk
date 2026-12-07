@@ -15,7 +15,7 @@ test('DASH fallback with no physical page never invents page one',()=>{const tex
 
 test('DASH fallback two reports retain distinct subject licences on physical pages 1 and 4',async t=>{
  const f=inboxRecoveryFixture(false);t.after(()=>f.close());const item=createBlankHabCase();f.repo.upsertCase({case:item},'CREATE_CASE');
- const base=new URL('./fixtures/browser-acceptance-20261015/BrokerDesk_Synthetic_Test_Pack/',import.meta.url),bytes=readFileSync(new URL('fixtures/04_dash_two_reports_text.pdf',base)),gold=JSON.parse(readFileSync(new URL('expected/expected-results.json',base)));
+ const base=new URL('./fixtures/repro/',import.meta.url),bytes=readFileSync(new URL('fixtures/04_dash_two_reports_text.pdf',base)),gold=JSON.parse(readFileSync(new URL('expected/expected-results.json',base)));
  f.repo.saveDocument(item.case_id,{id:'DOC',fileName:'dash.pdf',mimeType:'application/pdf',size:bytes.length,documentType:'OTHER',state:'UPLOADED',classification:{documentType:'OTHER',confidence:0,reason:'Ordinary existing two-report synthetic input'}},bytes,'dash.pdf');
  const r=await extractSavedDocument(f.repo,item.case_id,'DOC');assert.equal(r.business_evidence_eligible,false);assert.equal(r.sources.length,2);
  for(const[i,source]of r.sources.entries()){const field=source.fields.find(f=>f.field==='licenceNumber'),original=gold.test_subjects[i].licence;assert.equal(field.value,original.replace(/[ -]/g,''));assert(field.evidence.some(e=>e.text===original&&e.page===(i?4:1)&&e.location_status==='LOCATED'));assert(!field.evidence.some(e=>e.text===gold.test_subjects[i?0:1].licence));}

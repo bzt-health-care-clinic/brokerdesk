@@ -1,0 +1,20 @@
+[
+  "step5b01-quote-number.test.mjs",
+  "step5b01-wiring.test.mjs",
+  "step5b02-ownership.test.mjs",
+  "step5b03-installer.test.mjs",
+  "step5b03-local-ocr.test.mjs",
+  "step5b03-page-runner.test.mjs",
+  "step5b04-grouping.test.mjs",
+  "step5b04-installer.test.mjs",
+  "step5b05-06-installer.test.mjs",
+  "step5b05-diagnostics.test.mjs",
+  "step5b06-repo-integration.test.mjs",
+  "step5b06-vehicle-isolation.test.mjs",
+  "step5b07-driver-history.test.mjs",
+  "step5b07-installer.test.mjs",
+  "step5b07-parser-count-evidence.test.mjs",
+  "step5b07-step3d-fixture.test.mjs",
+  "step5b08-coverage.test.mjs",
+  "step5b08-installer.test.mjs"
+]
