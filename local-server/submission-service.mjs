@@ -459,6 +459,7 @@ export class SubmissionPilotService {
       if (existsSync(target)) throw bad("Package ID already has a stored archive but no completed import. Manual review required.", 409);
       context.staging = staging; context.target = target;
       writeFileSync(staging, archive);
+      this.repo.withIncompleteImportAccess(()=>{
       this.repo.upsertCase({ case: importedCase }, "IMPORT_CASE", { trustedSignature: true });
       for (const {mapped, originalPath} of storedRecords) {
         this.repo.saveDocument(caseId, mapped, parts.get(originalPath),
@@ -473,6 +474,7 @@ export class SubmissionPilotService {
         throw bad("Imported OPCF 43 vehicle assignment could not be verified.");
       if ((loaded.intake_support_evidence??[]).some(proof=>!this.repo.intakeProofStillValid(loaded,proof)))
         throw bad("Imported supporting evidence reference failed SHA-256 / page validation.");
+      });
       renameSync(staging, target);
       context.archiveStored = true;
       this.db.exec("BEGIN IMMEDIATE");

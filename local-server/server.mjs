@@ -190,6 +190,10 @@ export const server = http.createServer(async (request, response) => {
       if (brokerOnly) return sendJson(response, request, 403, { error: "Inbox actions require Auditor mode." });
       return sendJson(response, request, 200, pilot.updateTask(inboxAction[1], "AUDITOR-1", inboxAction[2]));
     }
+    const ordinaryCase=url.pathname.match(/^\/cases\/([A-Za-z0-9_-]+)/);
+    if(ordinaryCase)repositories.assertCaseAvailable(ordinaryCase[1]);
+    const ordinaryDocument=url.pathname.match(/^\/documents\/([A-Za-z0-9_-]+)/);
+    if(ordinaryDocument){const owner=db.prepare("SELECT case_id FROM documents WHERE id=?").get(ordinaryDocument[1]);if(owner)repositories.assertCaseAvailable(owner.case_id);}
     if (request.method === "GET" && url.pathname === "/cases") return sendJson(response, request, 200, repositories.listCases(url.searchParams.get("search") || "", url.searchParams.get("archived") === "true"));
     if (request.method === "POST" && url.pathname === "/cases") return sendJson(response, request, 201, repositories.upsertCase(await readJson(request), "CREATE_CASE"));
     const caseMatch = url.pathname.match(/^\/cases\/([A-Za-z0-9_-]+)$/);

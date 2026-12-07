@@ -3,6 +3,7 @@ name: BrokerDesk Step 5B isolated acceptance (Windows Node 24)
 on:
   push:
     branches:
+      - 'ci/brokerdesk-ocr-*'
       - feature/broker-auditor-lan-pilot
       - fix/step5b-acceptance-20261030
   workflow_dispatch:
@@ -38,11 +39,11 @@ jobs:
         run: node --version; npm --version
       - name: Original Step 3D five-case BDZIP end-to-end
         run: |
-          node --test tests/broker-step3d-vin-licence-bdzip.test.mjs
+          node --experimental-transform-types --test tests/broker-step3d-vin-licence-bdzip.test.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   step5b-regressions:
-    name: All Step 5B files (exact count)
+    name: Step 5B manifest and mandatory real RapidOCR
     runs-on: windows-2022
     timeout-minutes: 30
     defaults:
@@ -56,31 +57,36 @@ jobs:
           cache: npm
       - name: Install locked dependencies
         run: npm ci --include=dev --include=optional --no-audit --no-fund
-      - name: Install Tesseract 5 and English data
-        timeout-minutes: 12
+      - name: Prepare source-authored synthetic fixtures
+        run: node --experimental-transform-types scripts/prepare-test-fixtures.mjs
+      - name: Provision approved CI-only pinned RapidOCR
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          choco install tesseract --version=5.5.3.20260724 --yes --no-progress --limit-output
+          node --test tests/ci-ocr-provisioning.test.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $exe = Join-Path $env:ProgramFiles 'Tesseract-OCR\tesseract.exe'
-          if (-not (Test-Path -LiteralPath $exe)) { throw 'Tesseract executable missing' }
-          $version = (& $exe --version 2>&1 | Out-String)
-          if ($version -notmatch 'tesseract\s+v?5\.5\.3') { throw 'Tesseract 5 required' }
-          $langs = (& $exe --list-langs 2>&1 | Out-String)
-          if (-not ($langs.Split([Environment]::NewLine) -contains 'eng')) { throw 'English tessdata missing' }
-          "BROKERDESK_TESSERACT_EXE=$exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          'BROKERDESK_REQUIRE_REAL_TESSERACT=1' | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-      - name: Run mandatory real OCR integration tests
+          node scripts/provision-ci-ocr.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Mandatory real RapidOCR integration
+        env:
+          BROKERDESK_LOCAL_OCR_PROVIDER: rapidocr_onnx
         run: |
-          node --test tests/step5b03-engine-smoke.test.mjs
+          node --test tests/ci-ocr-readiness.test.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: All Step 5B synthetic and wiring tests
-        run: |
-          $files = @(Get-ChildItem -LiteralPath 'tests' -Filter 'step5b*.test.mjs' -File | Sort-Object Name | ForEach-Object { $_.FullName })
-          Write-Host "Step 5B test files: $($files.Count)"
-          if ($files.Count -ne 19) { throw 'Expected all 19 Step 5B test files; do not silently skip tests.' }
-          # document-ingestion.ts uses TS parameter properties; Node 24's default strip-only mode is insufficient.
-          & node --experimental-transform-types --test @files
+          node scripts/verify-ci-ocr.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --experimental-transform-types --test tests/local-rapidocr-engine-smoke.test.mjs tests/local-ocr-real-engine-app-path.test.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Record pinned OCR provisioning metadata
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: step5b-ocr-provisioning
+          path: ${{ runner.temp }}/brokerdesk-ocr-provisioning-step5b-regressions.json
+          retention-days: 3
+          if-no-files-found: warn
+      - name: Reviewed Step 5B manifest and synthetic/wiring gates
+        run: node scripts/run-step5b-tests.mjs
 
   original-layout:
     name: Layout and geometric source regressions

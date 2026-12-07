@@ -7,7 +7,7 @@ on:
       - '.github/workflows/step5b-acceptance.yml'
       - 'tests/acceptance/**'
       - 'tests/browser-acceptance.mjs'
-      - 'tests/step5b03-engine-smoke.test.mjs'
+      - 'tests/local-rapidocr-engine-smoke.test.mjs'
 permissions:
   contents: read
 jobs:

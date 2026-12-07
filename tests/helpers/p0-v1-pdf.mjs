@@ -17,6 +17,7 @@ export function makePdf(pages) {
       ctx.fillStyle = 'white'; ctx.fillRect(0, 0, 1224, 1584);
       ctx.fillStyle = 'black'; ctx.font = '24px Arial';
       page.lines.forEach((line, i) => ctx.fillText(line, 72, 110 + i * 36));
+      page.paint?.(ctx);
       const rgba = ctx.getImageData(0, 0, 1224, 1584).data;
       const rgb = Buffer.alloc(1224 * 1584 * 3);
       for (let i = 0; i < 1224 * 1584; i++) for (let c = 0; c < 3; c++) rgb[i * 3 + c] = rgba[i * 4 + c];

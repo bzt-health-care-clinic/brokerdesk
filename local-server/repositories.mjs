@@ -1,5 +1,5 @@
 import {currentOpcf43Vehicle,opcf43SourceMatchesVehicle,opcf43BillOfSaleValid,opcf43UsedVehicleStops} from "../lib/intake-support-evidence.ts";
-import {reviewKeyInDates, sameDaySignatureContext, businessDate, isDateReviewedNewBusiness, keyInDateTypes, dateDriverKey, dateDriverIdentity, datePolicyIdentity, signerNameKey, mvrDriverEvidenceAgrees} from "../lib/keyin-date-review.ts";
+import {autoMvrContext,reviewKeyInDates, sameDaySignatureContext, businessDate, isDateReviewedNewBusiness, keyInDateTypes, dateDriverKey, dateDriverIdentity, datePolicyIdentity, signerNameKey, mvrDriverEvidenceAgrees} from "../lib/keyin-date-review.ts";
 import {keyInCompletionBlockers} from "../lib/case-completion.ts";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, extname, join, relative, resolve } from "node:path";
@@ -96,17 +96,27 @@ function cachedSourceHash(filePath) {
 }
 
 export class LocalRepositories {
-  constructor(db, paths) { this.db = db; this.paths = paths; }
+  constructor(db, paths) { this.db = db; this.paths = paths; this.includeIncompleteImports=false; }
+  // Synchronous importer lifecycle only. Restore access before any request can run.
+  withIncompleteImportAccess(action) {
+    const previous=this.includeIncompleteImports;
+    this.includeIncompleteImports=true;
+    try { return action(); } finally { this.includeIncompleteImports=previous; }
+  }
+  assertCaseAvailable(id) {
+    if(!this.includeIncompleteImports && this.db.prepare("SELECT 1 FROM cases WHERE id=? AND EXISTS (SELECT 1 FROM import_recovery r WHERE r.reserved_case_id=cases.id AND (r.import_status<>'complete' OR NOT EXISTS (SELECT 1 FROM imported_packages p WHERE p.package_id=r.package_id AND p.imported_case_id=cases.id)))").get(safeId(id)))
+      throw Object.assign(new Error("Import is incomplete. Open import recovery for review."),{status:409});
+  }
 
   caseSummary(row) { return { id: row.id, label: row.label, insuredName: row.insured_name, caseType: row.case_type, carrier: row.carrier, policyNumber: row.policy_number, quoteNumber: row.quote_number, status: row.status, archived: Boolean(row.archived), createdAt: row.created_at, updatedAt: row.updated_at }; }
   listCases(search = "", archived = false) {
     const needle = `%${search.trim()}%`;
-    return this.db.prepare(`SELECT id,label,insured_name,case_type,carrier,policy_number,quote_number,status,archived,created_at,updated_at FROM cases WHERE deleted_at IS NULL AND archived=? AND (?='' OR insured_name LIKE ? OR policy_number LIKE ? OR quote_number LIKE ? OR vin LIKE ? OR client_code LIKE ?) ORDER BY created_at DESC, id DESC`)
+    return this.db.prepare(`SELECT id,label,insured_name,case_type,carrier,policy_number,quote_number,status,archived,created_at,updated_at FROM cases WHERE deleted_at IS NULL AND NOT EXISTS (SELECT 1 FROM import_recovery r WHERE r.reserved_case_id=cases.id AND (r.import_status<>'complete' OR NOT EXISTS (SELECT 1 FROM imported_packages p WHERE p.package_id=r.package_id AND p.imported_case_id=cases.id))) AND archived=? AND (?='' OR insured_name LIKE ? OR policy_number LIKE ? OR quote_number LIKE ? OR vin LIKE ? OR client_code LIKE ?) ORDER BY created_at DESC, id DESC`)
       .all(archived ? 1 : 0, search.trim(), needle, needle, needle, needle, needle).map((row) => this.caseSummary(row));
   }
-  getCase(id) { const row = this.db.prepare("SELECT * FROM cases WHERE id=? AND deleted_at IS NULL").get(safeId(id)); return row ? { ...parse(row.case_json), label: row.label, status: row.status } : null; }
+  getCase(id) { if(!this.includeIncompleteImports && this.db.prepare("SELECT 1 FROM cases WHERE id=? AND EXISTS (SELECT 1 FROM import_recovery r WHERE r.reserved_case_id=cases.id AND (r.import_status<>'complete' OR NOT EXISTS (SELECT 1 FROM imported_packages p WHERE p.package_id=r.package_id AND p.imported_case_id=cases.id)))").get(safeId(id)))return null; const row = this.db.prepare("SELECT * FROM cases WHERE id=? AND deleted_at IS NULL").get(safeId(id)); return row ? { ...parse(row.case_json), label: row.label, status: row.status } : null; }
   upsertCase(data, action = "UPDATE_CASE", { trustedSignature = false } = {}) {
-    let item = { ...data.case }; const id = safeId(item.case_id); const stamp = now(); const vehicle = item.vehicles?.[0];
+    let item = { ...data.case }; const id = safeId(item.case_id); const stamp = now(); const vehicle = item.vehicles?.[0]; this.assertCaseAvailable(id);
     // Signed confirmation is server-owned. Ordinary PUT/autosave/JSON imports
     // cannot set or replace a verified signature reference.
     if (!trustedSignature) {
@@ -488,7 +498,7 @@ export class LocalRepositories {
         if(request.required_signers!==undefined&&!signerMode)throw signatureError("Required signer dates apply only to application signing.",400);
         if(request.action!=="verify"||!["signature","quote","mvr"].includes(kind)||request.same_policy!==true||
           (!signerMode&&!businessDate(request.date,kind)))throw signatureError("Verify the actual date and that the original belongs to this policy; use YYYY-MM-DD or an offset-qualified completed-signature timestamp.",400);
-        if(kind==="mvr"&&item.case_type!=="new_auto")throw signatureError("MVR date review does not apply to Home.",400);
+        if(kind==="mvr"&&!autoMvrContext(item,this.listDocuments(caseId)).applicable)throw signatureError("MVR date review does not apply to Home.",400);
         const ref=this.evidenceReference(item,request.documentId,request.logicalDocumentId,keyInDateTypes(item,kind));
         if(!ref||!ref.logicalDocumentId)throw signatureError("Select this Case's active, hashed source section.",409);
         const page=request.evidence_page;
@@ -538,6 +548,7 @@ export class LocalRepositories {
           if(!mvrDriverEvidenceAgrees(record,ref.logicalDocumentId,driver))throw signatureError("MVR section belongs to a different driver or contains a conflicting licence number. Review the original.",409);
         }
         const row={id:randomUUID(),kind,date:signerMode?"":request.date,evidence_page:page,same_policy:true,policy_identity:datePolicyIdentity(item),
+          ...(kind==="mvr"&&item.case_type!=="new_auto"?{auto_policy_context:autoMvrContext(item,this.listDocuments(caseId)).identity}:{}),
           document_id:ref.documentId,logical_document_id:ref.logicalDocumentId,document_type:ref.type,
           source_sha256:ref.hash,start_page:ref.startPage,end_page:ref.endPage,
           ...(driver?{driver_key:dateDriverKey(driver),driver_identity:dateDriverIdentity(driver)}:{}),

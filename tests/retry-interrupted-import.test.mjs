@@ -88,7 +88,23 @@ test("completed and historical successes cannot be retried",t=>{
 test("retry final failure preserves pending and resources",t=>{
  const f=fixture(t);f.reserve();const original=failAudit(f);const e=capture(()=>f.pilot.retryInterruptedImport(f.pkg.archive));
  assert.equal(e.cause,original);assert.equal(f.recovery().import_status,"pending");assert.equal(lockCount(f),0);
- assert(f.repo.getCase(f.recovery().reserved_case_id));assert.equal(f.pilot.listInterruptedImports()[0].archive,"PRESENT");
+ const recovery=f.recovery(),id=recovery.reserved_case_id;
+ assert.equal(f.repo.getCase(id),null,"Pending import must stay unavailable through ordinary opening");
+ assert(!f.repo.listCases().some(row=>row.id===id));
+ const retained=f.db.prepare("SELECT case_json,deleted_at FROM cases WHERE id=?").get(id);
+ assert(retained,"Reserved Case remains in internal storage for recovery");
+ assert.equal(retained.deleted_at,null);
+ assert.equal(JSON.parse(retained.case_json).submission_origin.package_id,f.pkg.manifest.package_id);
+ assert.equal(recovery.package_id,f.pkg.manifest.package_id);
+ const snapshot=f.pilot.recoverySnapshot(f.pkg.manifest.package_id)[0];
+ assert.equal(snapshot.import_status,"pending");assert.equal(snapshot.case_present,true);
+ assert.equal(f.pilot.listInterruptedImports()[0].archive,"PRESENT");
+ const archive=join(f.paths.base,"packages",f.pkg.manifest.package_id+".bdzip");
+ assert(existsSync(archive));
+ assert.equal(createHash("sha256").update(fs.readFileSync(archive)).digest("hex"),
+   createHash("sha256").update(f.pkg.archive).digest("hex"));
+ assert.equal(f.db.prepare("SELECT count(*) n FROM inbox_tasks").get().n,0);
+ assert.equal(f.db.prepare("SELECT count(*) n FROM audit_events WHERE action='PACKAGE_IMPORTED'").get().n,0);
  assert.equal(f.db.prepare("SELECT count(*) n FROM imported_packages").get().n,0);
 });
 test("retry success then release failure retains completed resources",t=>{

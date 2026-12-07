@@ -8,7 +8,7 @@ import { claimRows, normalizedClaim } from "../lib/claim-records.ts";
 import { confirmedDriverFromProposal, proposedDrivers } from "../lib/proposed-drivers.ts";
 import type { PackagePage, UploadedDocumentRecord } from "../lib/extraction-types.ts";
 
-const base = "tests/fixtures/browser-acceptance-20261015/BrokerDesk_Synthetic_Test_Pack/fixtures";
+const base = "tests/fixtures/browser-repro/fixtures";
 async function pages(fileName: string) {
   const bytes = readFileSync(`${base}/${fileName}`);
   const pdf = await getDocument({ data: new Uint8Array(bytes), useSystemFonts: true }).promise;
@@ -26,7 +26,7 @@ function record(fileName: string): UploadedDocumentRecord {
   return { id: `synthetic-${fileName}`, fileName, mimeType: "application/pdf", size: 1, documentType: "OTHER", classification: { documentType: "OTHER", confidence: .1, reason: "before page extraction" }, state: "UPLOADED" };
 }
 const quote = await pages("01_auto_quote_text.pdf");
-assert.match(quote[0].text!, /Effective Date 2026-10-01\n/);
+assert.match(quote[0].text!, /Effective Date:? 2026-10-01\n/);
 const quoteParsed = await parserFor("AUTO_QUOTE")!.parse({ text: quote[0].text!, confidence: .99, pages: quote }, { fileName: "quote.pdf" });
 assert.equal(quoteParsed.data.effectiveDate, "2026-10-01");
 assert.equal(quoteParsed.data.quoteNumber, "SYN-Q-AUTO-001");
@@ -72,7 +72,10 @@ const hab = await pages("06_hab_mortgage_and_dates_text.pdf");
 const habParsed = await parserFor("HAB_APPLICATION")!.parse({ text: hab[0].text!, confidence: .99, pages: hab }, { fileName: "hab.pdf" });
 assert.equal(habParsed.data.riskAddress, "100 TEST FIXTURE LANE, EXAMPLEVILLE, ON, A1A 1A1");
 assert.equal(habParsed.data.mortgagee, "SYNTHETIC TEST LENDER");
-assert.equal(habParsed.data.numberOfMortgages, "1");
+const properties=(habParsed.entities??[]).filter(entity=>entity.kind==="PROPERTY"&&entity.data.riskAddress==="100 TEST FIXTURE LANE, EXAMPLEVILLE, ON, A1A 1A1");
+assert.equal(properties.length,1);
+assert.equal(properties[0].data.numberOfMortgages,1);
+assert(properties[0].fieldEvidence.numberOfMortgages.some(e=>e.page===1));
 assert.equal(habParsed.data.propertyInsuredSince, "2020-06-01");
 assert.equal(habParsed.data.continuouslyInsuredSince, "2014-04-01");
 assert.equal(habParsed.data.occupiedSince, "2020-05-20");
