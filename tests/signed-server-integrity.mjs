@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import {prepareAutoCompletion} from "./helpers/completion-fixture.mjs";
 import { mkdtempSync, rmSync, readFileSync, writeFileSync, statSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -71,8 +72,10 @@ try {
   db.exec("DROP TRIGGER fail_unverify");
 
   // A section reclassification revokes the approval atomically, including KEYED.
+  assert.throws(()=>repo.upsertCase({case:{...get(),status:"keyed"}}),/Key-in date review/);
+  prepareAutoCompletion(repo,caseId,{applicationId:"SOURCE1",applicationSectionId:"SECTION1"});
   repo.upsertCase({ case: { ...get(), status: "keyed" } });
-  const record = repo.listDocuments(caseId)[0];
+  const record = repo.listDocuments(caseId).find(record=>record.id==="SOURCE1");
   repo.updateDocument("SOURCE1", {
     ...record,
     logicalDocuments: record.logicalDocuments.map(section => ({ ...section, documentType: "MVR" })),

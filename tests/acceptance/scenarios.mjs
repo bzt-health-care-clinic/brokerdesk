@@ -12,8 +12,9 @@ export const names = {
 };
 export async function runScenario(id, page, rt, result) {
   const step = async (name, fn, category = 'workflow') => {
-    try { await fn(); result.checks.push({ name, category, status: 'PASS' }); }
-    catch (e) { result.checks.push({ name, category, status: 'FAILED', error: e.message }); }
+    console.log('CHECK '+id+' '+name);
+    try { await fn(); result.checks.push({ name, category, status: 'PASS' }); console.log('PASS '+id+' '+name); }
+    catch (e) { result.checks.push({ name, category, status: 'FAILED', error: e.message }); console.log('FAIL '+id+' '+name+' '+e.message); }
   };
   const cases = () => api('/cases');
   const saved = caseId => api(`/cases/${caseId}`);
@@ -62,18 +63,22 @@ export async function runScenario(id, page, rt, result) {
     return (await docs(caseId)).filter(d => !before.includes(d.id));
   }
   async function downloadedSourceMatches(doc, original, expectedFilename) {
-    // Headless Chromium downloads inline PDFs rather than navigating a popup.
-    // A browser download is still an actual UI-triggered GET: verify its URL,
-    // saved bytes and, for renamed evidence, the user-visible filename.
-    const waiting = page.waitForEvent('download');
-    await card(doc).getByRole('button', { name: 'Open', exact: true }).click();
-    const download = await waiting;
-    assert.equal(new URL(download.url()).pathname, `/documents/${doc.id}/file`);
-    assert.match(download.suggestedFilename(), /\.pdf$/i);
-    if (expectedFilename) assert.equal(download.suggestedFilename(), expectedFilename);
-    const downloadedPath = await download.path();
-    assert(downloadedPath, 'Browser did not retain its downloaded PDF');
-    assert.equal(sha(await readFile(downloadedPath)), sha(await readFile(fixture(original))), 'UI-opened PDF bytes changed');
+    const download=page.waitForEvent('download',{timeout:20000}).then(async d=>{
+      assert.equal(new URL(d.url()).pathname,'/documents/'+doc.id+'/file');
+      if(expectedFilename)assert.equal(d.suggestedFilename(),expectedFilename);
+      const file=await d.path();assert(file);assert.equal(sha(await readFile(file)),sha(await readFile(fixture(original))));
+    });
+    const popup=page.context().waitForEvent('page',{timeout:20000}).then(async opened=>{
+      try{
+        await opened.waitForURL(url=>url.pathname==='/documents/'+doc.id+'/file');
+        assert.equal(new URL(opened.url()).pathname,'/documents/'+doc.id+'/file');
+        // The native PDF viewer can display inline instead of downloading.
+        // Stored and served original bytes are checked independently below.
+        await bytesKept(doc,original);
+      }finally{await opened.close();}
+    });
+    await card(doc).getByRole('button',{name:'Open',exact:true}).click();
+    await Promise.any([download,popup]);
   }
   async function bytesKept(doc, original) {
     const db = new DatabaseSync(resolve(rt.data, 'brokerdesk.db'), { readOnly: true });
@@ -81,11 +86,11 @@ export async function runScenario(id, page, rt, result) {
     finally { db.close(); }
     const r = await fetch(`${backend}/documents/${doc.id}/file`); assert.equal(r.status, 200); assert.equal(sha(Buffer.from(await r.arrayBuffer())), sha(await readFile(fixture(original))));
   }
-  async function reparse(caseId, doc) {
+  async function reread(caseId, doc) {
     const before = rt.calls.length;
     const put = await responseDuring(page, r => r.url() === `${backend}/documents/${doc.id}` && r.request().method() === 'PUT',
-      () => card(doc).getByRole('button', { name: 'Reparse saved text (local)', exact: true }).click()); assert(put.ok());
-    await poll(async () => (await docs(caseId)).find(d => d.id === doc.id), 'reparsed saved record'); assert.equal(rt.calls.length, before);
+      () => card(doc).getByRole('button', { name: 'Re-read file', exact: true }).click()); assert(put.ok());
+    await poll(async () => (await docs(caseId)).find(d => d.id === doc.id), 'reread saved record'); assert.equal(rt.calls.length-before,(doc.packagePages??[]).filter(p=>['rapidocr_onnx','rapidocr_onnx'].includes(p.extractionProvider)).length);
   }
   async function acceptSuggestions(caseId, doc) {
     if ((doc.suggestedSections ?? []).some(s => s.suggestionStatus === 'PENDING')) {
@@ -170,7 +175,7 @@ export async function runScenario(id, page, rt, result) {
     await page.getByPlaceholder('Generate a concise note from this case.').fill(note);
     await poll(async () => (await api(`/cases/${first}/notes`)).portal === note, 'note saved');
     await step('Older-case edit does not reorder list', async () => { assert.deepEqual((await cases()).map(c => c.id), order); const labels = await page.locator('.local-case-list button strong').allTextContents(); assert.deepEqual(labels, (await cases()).map(c => c.label)); });
-    await step('Note survives refresh and actual backend restart', async () => { await page.reload(); await page.getByPlaceholder('Generate a concise note from this case.').waitFor(); assert.equal(await page.getByPlaceholder('Generate a concise note from this case.').inputValue(), note); result.restart = await rt.restart(); await page.reload(); await page.getByPlaceholder('Generate a concise note from this case.').waitFor(); assert.equal(await page.getByPlaceholder('Generate a concise note from this case.').inputValue(), note); });
+    await step('Note survives refresh and actual backend restart', async () => { await page.reload(); await page.getByPlaceholder('Generate a concise note from this case.').waitFor(); assert.equal(await page.getByPlaceholder('Generate a concise note from this case.').inputValue(), note); await page.waitForLoadState("networkidle"); await page.goto("about:blank"); result.restart = await rt.restart(); await page.goto(frontend); await page.getByPlaceholder('Generate a concise note from this case.').waitFor(); assert.equal(await page.getByPlaceholder('Generate a concise note from this case.').inputValue(), note); });
     await step('Delete both cases; final empty state stays empty', async () => { for (const caseId of [first,second]) { await selectCase(caseId); await prompts(() => page.locator('.delete-case').click(), () => ''); await poll(async () => !(await cases()).some(c => c.id === caseId), 'case removed'); } await page.getByRole('heading', { name: 'No case selected' }).waitFor(); await page.reload(); await page.getByRole('heading', { name: 'No case selected' }).waitFor(); assert.deepEqual(await cases(), []); });
   }
   if (id === 'B') {
@@ -191,37 +196,38 @@ export async function runScenario(id, page, rt, result) {
       assert.match(dash.packagePages.map(p => p.text).join(' '), /first.party[\s\S]{0,100}(unknown|not (?:available|provided|specified)|unconfirmed)/i);
       await page.getByRole('tab', { name: 'Claims', exact: true }).click(); assert((await page.locator('.tab-body').innerText()).includes('2017-09-28'));
     }, 'extraction');
-    await step('One intended effective date in claim review and summary', async () => { const c = await saved(caseId); assert.equal(c.policy.effective_date, expected.policy_assessment_date); await page.getByRole('tab', { name: 'Claims', exact: true }).click(); assert((await page.locator('.tab-body').innerText()).includes(expected.policy_assessment_date)); await page.getByRole('button', { name: /Start key-in/i }).click(); assert((await page.getByRole('dialog').innerText()).includes(expected.policy_assessment_date)); await page.keyboard.press('Escape'); }, 'extraction');
+    await step('One intended effective date in claim review and summary', async () => { const c = await saved(caseId); assert.equal(c.policy.effective_date, expected.policy_assessment_date); await page.getByRole('tab', { name: 'Claims', exact: true }).click(); assert((await page.locator('.tab-body').innerText()).includes(expected.policy_assessment_date)); const summaryTrigger=page.getByRole('button', { name: /^(Start key-in|Review key-in dates)/i }); const readonly=(await summaryTrigger.innerText()).startsWith('Review'); await summaryTrigger.click(); if(readonly){assert(!['ready_to_key_in','keyed'].includes((await saved(caseId)).status)); assert(await page.getByText('Dates not cleared. Readonly summary;', {exact:false}).count());} assert((await page.getByRole('dialog').innerText()).includes(expected.policy_assessment_date)); await page.keyboard.press('Escape'); }, 'extraction');
   }
   if (id === 'C') {
     const caseId = await newCase(); const count = rt.calls.length;
     const [scan] = await upload(caseId, ['02_ownership_scan.pdf']);
-    await step('Real PDF.js worker/render to external provider boundary', async () => { assert.equal(rt.calls.length-count, 1); assert(rt.calls[count].width > 600); assert.equal(scan.packagePages[0].extractionProvider, 'ocr_space'); assert.equal(scan.packagePages[0].page, 1); assert(result.workers.some(url => /pdf.*worker/i.test(url) || /^blob:https?:\/\//i.test(url)), 'No PDF.js worker observed (asset or Vite blob worker)'); await bytesKept(scan, '02_ownership_scan.pdf'); await downloadedSourceMatches(scan, '02_ownership_scan.pdf'); });
+    await step('Real PDF.js worker/render to real local-only RapidOCR boundary', async () => { assert.equal(rt.calls.length-count, 1); assert(rt.calls[count].width > 600); assert.equal(scan.packagePages[0].extractionProvider, 'rapidocr_onnx'); assert.equal(scan.packagePages[0].page, 1); assert.notEqual(scan.packagePages[0].ocrGeometryVerified, true, 'Local RapidOCR without orientation proof must not validate Ownership layout'); assert.equal(scan.state, 'NEEDS_REVIEW'); assert(result.workers.some(url => /pdf.*worker/i.test(url) || /^blob:https?:\/\//i.test(url)), 'No PDF.js worker observed (asset or Vite blob worker)'); await bytesKept(scan, '02_ownership_scan.pdf'); await downloadedSourceMatches(scan, '02_ownership_scan.pdf'); });
     const mixedCount = rt.calls.length; const [mixed] = await upload(caseId, ['05_mixed_auto_package.pdf']);
-    await step('Twelve real pages, only physical page 4 sent to provider', async () => { assert.equal(mixed.packagePages.length, 12); assert.deepEqual(mixed.packagePages.filter(p => p.extractionProvider === 'ocr_space').map(p => p.page), [4]); assert.equal(rt.calls.length-mixedCount, 1); assert.match(rt.calls[mixedCount].name, /-page-4.jpg$/); assert.equal(mixed.packagePages.filter(p => p.extractionProvider === 'embedded_pdf_text').length, 11); await bytesKept(mixed, '05_mixed_auto_package.pdf'); });
+    await step('Twelve real pages, only physical page 4 sent to real local RapidOCR', async () => { assert.equal(mixed.packagePages.length, 12); assert.deepEqual(mixed.packagePages.filter(p => p.extractionProvider === 'rapidocr_onnx').map(p => p.page), [4]); assert.equal(rt.calls.length-mixedCount, 1); assert.match(rt.calls[mixedCount].name, /-page-4.jpg$/); assert.equal(mixed.packagePages.filter(p => p.extractionProvider === 'embedded_pdf_text').length, 11); await bytesKept(mixed, '05_mixed_auto_package.pdf'); });
     await step('Mixed report sections and physical provenance', async () => { const sections = mixed.suggestedSections?.length ? mixed.suggestedSections : mixed.logicalDocuments; for (const truth of expected.mixed_package_expected_sections.filter(s => ['MVR','DASH_AUTOPLUS'].includes(s.type))) assert(sections.some(s => s.documentType === (truth.type === 'DASH_AUTOPLUS' ? 'DASH' : truth.type) && s.startPage === truth.pages[0] && s.endPage === truth.pages[1])); for (const source of mixed.parsedSources ?? []) for (const e of Object.values(source.fieldEvidence).flat()) if (e.page) assert(e.page >= 1 && e.page <= 12); }, 'extraction');
     await step('Mixed subjects remain distinct or visibly unassigned', () => reports(caseId, [mixed], true), 'extraction');
     await step('Unsigned application is not granted signed validity', async () => { const c = await saved(caseId); assert.notEqual(c.signed, true); const d = (await docs(caseId)).find(d => d.id === mixed.id); assert(!d.logicalDocuments.some(s => s.documentType === 'AUTO_APPLICATION' && s.validationStatus === 'VALID')); });
-    await step('Local reparse, reload and case switch make no new OCR requests', async () => { const n = rt.calls.length; await reparse(caseId, mixed); await page.reload(); await card(mixed).waitFor(); const other = await newCase('New Auto', 'C switch target'); assert(other !== caseId); await selectCase(caseId); await card(mixed).waitFor(); assert.equal(rt.calls.length, n); });
+    await step('Explicit re-read repeats required OCR; reload and case switch add none', async () => { await reread(caseId, mixed); const n = rt.calls.length; await page.reload(); await card(mixed).waitFor(); const other = await newCase('New Auto', 'C switch target'); assert(other !== caseId); await selectCase(caseId); await card(mixed).waitFor(); assert.equal(rt.calls.length, n); });
     await step('Provider failure stays in document card, not full-page crash', async () => { rt.failProviderOnce(); const [failed] = await upload(caseId, ['02_ownership_scan.pdf']); assert.equal(failed.packageProgress.status, 'PARTIAL'); assert.equal(failed.packageProgress.failed, 1); assert.match(await card(failed).innerText(), /failed|partial/i); assert.equal(await page.locator('vite-error-overlay').count(), 0); await page.getByRole('button', { name: 'Upload documents', exact: true }).waitFor(); });
   }
   if (id === 'D') {
-    const caseId = await newCase(); const [original] = await upload(caseId, ['05_mixed_auto_package.pdf']);
+    // Source withdrawal is checked independently of NB date authorization.
+    const caseId = await newCase('Policy Change'); const [original] = await upload(caseId, ['05_mixed_auto_package.pdf']);
     let doc = await acceptSuggestions(caseId, original); const section = doc.logicalDocuments.find(s => s.documentType === 'AUTO_QUOTE') ?? doc.logicalDocuments[0]; assert(section, 'No section to edit');
     const siblings = doc.logicalDocuments.filter(s => s.id !== section.id).map(s => s.id);
     await step('Manual decision survives source withdrawal with review flag', async () => {
-      await page.getByRole('button', { name: /Start key-in/i }).click(); await page.keyboard.press('Escape');
+      const summaryTrigger=page.getByRole('button', { name: /^(Start key-in|Review key-in dates)/i }); const readonly=(await summaryTrigger.innerText()).startsWith('Review'); await summaryTrigger.click(); if(readonly){assert(!['ready_to_key_in','keyed'].includes((await saved(caseId)).status)); assert(await page.getByText('Dates not cleared. Readonly summary;', {exact:false}).count());} await page.keyboard.press('Escape');
       const before = await poll(async () => {
         const current = await saved(caseId);
         return current.field_sources?.some(field => field.values?.some(value => value.documentId === doc.id && value.logicalDocumentId === section.id)) ? current : false;
       }, 'accepted section source reconciled into case', 45000);
-      const selected = before.field_sources.find(field => field.values.some(value => value.documentId === doc.id && value.logicalDocumentId === section.id));
+      const selected = before.field_sources.find(field => field.field==='quoteNumber'&&field.values.some(value => value.documentId === doc.id && value.logicalDocumentId === section.id));
       assert(selected, 'No active source from the section being withdrawn');
       const controls = page.locator('.manual-evidence-decision');
       await controls.waitFor();
       await controls.getByRole('combobox', { name: 'Evidence field to confirm' }).selectOption(selected.field);
-      await prompts(() => controls.getByRole('button', { name: 'Enter correct value', exact: true }).click(), () => 'Synthetic retained broker decision');
-      const manual = await poll(async () => (await saved(caseId)).field_sources.find(f => f.status === 'resolved' && f.resolved_value === 'Synthetic retained broker decision' && !before.field_sources.some(b => b.field === f.field && b.resolved_value === f.resolved_value)), 'manual decision');
+      await prompts(() => controls.getByRole('button', { name: 'Enter correct value', exact: true }).click(), () => 'SYN-REVIEWED-Q002');
+      const manual = await poll(async () => (await saved(caseId)).field_sources.find(f => f.status === 'resolved' && f.resolved_value === 'SYN-REVIEWED-Q002' && !before.field_sources.some(b => b.field === f.field && b.resolved_value === f.resolved_value)), 'manual decision');
       result.manualDecision = { field: manual.field, value: manual.resolved_value, sources: manual.values };
     });
     await step('Manual section edit and local reparse retain classification/association', async () => {
@@ -229,7 +235,7 @@ export async function runScenario(id, page, rt, result) {
       const row = card(doc).locator('.section-manager:not(.suggested-sections) article').nth(doc.logicalDocuments.findIndex(s => s.id === section.id));
       const put = await responseDuring(page, r => r.url() === `${backend}/documents/${doc.id}` && r.request().method() === 'PUT',
         () => prompts(() => row.getByRole('button', { name: 'Edit', exact: true }).click(), (m, fallback) => m.startsWith('Driver or vehicle') ? 'Synthetic manually reviewed section' : m.startsWith('Subject type') ? 'DRIVER' : m.startsWith('Associate section') ? '1' : fallback)); assert(put.ok()); doc = (await docs(caseId)).find(d => d.id === doc.id); const manual = doc.logicalDocuments.find(s => s.id === section.id); assert.equal(manual.classificationSource, 'MANUAL');
-      await reparse(caseId, doc); const after = (await docs(caseId)).find(d => d.id === doc.id).logicalDocuments.find(s => s.id === section.id); assert.equal(after.documentType, manual.documentType); assert.equal(after.subjectId, manual.subjectId); assert.equal(after.subjectName, manual.subjectName);
+      await reread(caseId, doc); const after = (await docs(caseId)).find(d => d.id === doc.id).logicalDocuments.find(s => s.id === section.id); assert.equal(after.documentType, manual.documentType); assert.equal(after.subjectId, manual.subjectId); assert.equal(after.subjectName, manual.subjectName);
     });
     await step('Deleting section withdraws automatic facts; siblings/file remain', async () => {
       doc = (await docs(caseId)).find(d => d.id === doc.id);
@@ -242,8 +248,8 @@ export async function runScenario(id, page, rt, result) {
     });
     await step('Rename and actual backend restart preserve physical/logical identity', async () => {
       const response = await responseDuring(page, r => r.url() === `${backend}/documents/${doc.id}/rename`,
-        () => prompts(() => card(doc).getByRole('button', { name: 'Rename', exact: true }).click(), () => 'Synthetic combined reviewed.pdf')); assert(response.ok());
-      result.restart = await rt.restart(); await page.reload(); doc = (await docs(caseId)).find(d => d.id === doc.id); assert.equal(doc.originalFileName, '05_mixed_auto_package.pdf'); assert.equal(doc.currentFileName, 'Synthetic combined reviewed.pdf'); assert.deepEqual(doc.logicalDocuments.map(s => s.id), siblings); await bytesKept(doc, '05_mixed_auto_package.pdf'); await card(doc).waitFor();
+        () => prompts(async () => { await card(doc).getByText('More', { exact: true }).click(); await card(doc).getByRole('button', { name: 'Rename', exact: true }).click(); }, () => 'Synthetic combined reviewed.pdf')); assert(response.ok());
+      await page.waitForLoadState("networkidle"); await page.goto("about:blank"); result.restart = await rt.restart(); await page.goto(frontend); doc = (await docs(caseId)).find(d => d.id === doc.id); assert.equal(doc.originalFileName, '05_mixed_auto_package.pdf'); assert.equal(doc.currentFileName, 'Synthetic combined reviewed.pdf'); assert.deepEqual(doc.logicalDocuments.map(s => s.id), siblings); await bytesKept(doc, '05_mixed_auto_package.pdf'); await card(doc).waitFor();
       await downloadedSourceMatches(doc, '05_mixed_auto_package.pdf', 'Synthetic combined reviewed.pdf');
     });
   }

@@ -3,8 +3,14 @@ on:
   workflow_dispatch:
   push:
     branches:
+      - 'ci/brokerdesk-ocr-*'
+      - feature/auditor-step4b
+      - feature/broker-step4a-ui
+      - feature/broker-review-step3e
       - 'review/signed-evidence-integrity-*'
       - 'review/real-document-underwriting-*'
+      - feature/broker-auditor-lan-pilot
+      - fix/step5b-acceptance-20261030
   pull_request:
     branches:
       - main
@@ -14,6 +20,8 @@ jobs:
   readiness:
     runs-on: windows-2022
     timeout-minutes: 35
+    env:
+      BROKERDESK_LOCAL_OCR_PROVIDER: rapidocr_onnx
     defaults:
       run:
         shell: pwsh
@@ -24,7 +32,8 @@ jobs:
           foreach ($file in @('.env', '.env.local', '.env.development', '.env.development.local')) {
             if (Test-Path -LiteralPath $file) { throw 'Do not supply application environment files to acceptance CI' }
           }
-          if (-not (Test-Path 'tests/fixtures/browser-acceptance-20261015/BrokerDesk_Synthetic_Test_Pack/expected/expected-results.json')) { throw 'Synthetic pack missing' }
+          if (-not (Test-Path 'tests/helpers/generate-browser-fixtures.mjs')) { throw 'Source fixture authoring tool missing' }
+
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
@@ -32,6 +41,27 @@ jobs:
       - name: Install locked application dependencies
         timeout-minutes: 8
         run: npm ci --include=dev --include=optional --no-audit --no-fund
+      - name: Generate and validate fictitious fixture inputs
+        run: |
+          node --experimental-transform-types scripts/prepare-test-fixtures.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --experimental-transform-types tests/searchable-pdf-fixtures.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Provision approved CI-only pinned RapidOCR
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          node --test tests/ci-ocr-provisioning.test.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/provision-ci-ocr.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify approved pinned local OCR readiness
+        run: |
+          node --test tests/ci-ocr-readiness.test.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/verify-ci-ocr.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Install browser tooling from locked Next peer baseline
         timeout-minutes: 4
         run: |
@@ -47,7 +77,24 @@ jobs:
         run: node tests/local-origins.mjs
       - name: Preflight then A–E (one browser, serial, zero retries)
         timeout-minutes: 18
-        run: node tests/browser-acceptance.mjs
+        run: node --experimental-transform-types tests/browser-acceptance.mjs
+      - name: Pilot Auditor inbox Chromium smoke (synthetic package)
+        timeout-minutes: 7
+        run: |
+          node --experimental-transform-types tests/pilot-browser.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Pilot Broker file-only Chromium smoke (synthetic case)
+        timeout-minutes: 7
+        run: |
+          node --experimental-transform-types tests/broker-role-browser.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Broker Step 4A actual MVR DASH Chromium form smoke
+        timeout-minutes: 7
+        run: |
+          node --check tests/broker-step4a-browser.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node tests/broker-step4a-browser.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Report missing harness output
         if: always()
         run: |
@@ -62,6 +109,7 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
           path: |
+            ${{ runner.temp }}/brokerdesk-ocr-provisioning-readiness.json
             tests/.acceptance-runs/run-*/results.json
             tests/.acceptance-runs/run-*/backend.log
             tests/.acceptance-runs/run-*/frontend.log

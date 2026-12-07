@@ -1,19 +1,74 @@
+import {currentOpcf43Vehicle,opcf43SourceMatchesVehicle,opcf43BillOfSaleValid,opcf43UsedVehicleStops} from "../lib/intake-support-evidence.ts";
+import {autoMvrContext,reviewKeyInDates, sameDaySignatureContext, businessDate, isDateReviewedNewBusiness, keyInDateTypes, dateDriverKey, dateDriverIdentity, datePolicyIdentity, signerNameKey, mvrDriverEvidenceAgrees} from "../lib/keyin-date-review.ts";
+import {keyInCompletionBlockers} from "../lib/case-completion.ts";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, extname, join, relative, resolve } from "node:path";
 import { randomUUID, createHash } from "node:crypto";
 import { deflateRawSync } from "node:zlib";
-import { audit } from "./database.mjs";
+import { audit, hasLegacyExtraction } from "./database.mjs";
 import { inside, safeId, safeRelativePath } from "./paths.mjs";
 
 const now = () => new Date().toISOString();
+const authorizationKey = "transaction_authorization";
+const namesKey = "named_insured_comparison";
+const proofKeyName = "intake_support_evidence";
+const discountKeyName = "intake_discount_review";
+const warningsKeyName = "intake_warning_facts";
+const opcf43KeyName = "intake_opcf43_vehicle_target";
+const supportDocs = {
+  OPCF43:{ "43":["BILL_OF_SALE"] },
+  SIGNED_OPCF:{ "28A":["OPCF_FORM","POLICY_CHANGE"],"49":["OPCF_FORM","POLICY_CHANGE"],
+    "19":["OPCF_FORM","POLICY_CHANGE"],"13C":["OPCF_FORM","POLICY_CHANGE"] },
+  OLD_VEHICLE:{ "PHYSICAL_DAMAGE":["VEHICLE_PHOTO","SAFETY_INSPECTION"] },
+  DISCOUNT:{ "DRIVER_TRAINING":["DRIVER_TRAINING_CERTIFICATE"],STUDENT:["STUDENT_PROOF"],
+    WINTER_TIRES:["WINTER_TIRE_PROOF"],ANTI_THEFT:["ANTI_THEFT_PROOF"],RETIREE:["RETIREMENT_PROOF"] }
+};
+const discountSubjects={DRIVER_TRAINING:"DRIVER",STUDENT:"DRIVER",WINTER_TIRES:"VEHICLE",ANTI_THEFT:"VEHICLE",RETIREE:"DRIVER"};
+const supportedPeople=item=>(item.drivers??[]).map(d=>String(d.id||d.name||"").trim());
+const supportedVehicles=item=>(item.vehicles??[]).map(v=>String(v.id||v.vin||"").trim());
+const validSubjects=list=>list.every(Boolean)&&new Set(list.map(x=>x.toUpperCase())).size===list.length;
+const isValidDay=text=>typeof text==="string" && /^\d{4}-\d{2}-\d{2}$/.test(text) &&
+  Number.isFinite(Date.parse(text+"T00:00:00Z")) && new Date(text+"T00:00:00Z").toISOString().slice(0,10)===text;
+const supportIdentity=proof=>[proof.purpose,proof.code,String(proof.subject_key??"").toUpperCase()].join("|");
+const selectedPolicyOpcf43=item=>{
+  const marker=/(?:^|[^A-Z0-9])(?:OPCF[\s-]*)?43(?![A-Z0-9])/i;
+  if((item.coverage?.endorsements??[]).some(v=>typeof v==="string"&&marker.test(v))) return true;
+  return (item.policy_change?.endorsement_changes??[]).some(v=>
+    v.action!=="REMOVE" && !["DECLINED","NOT_ELIGIBLE","REMOVED"].includes(v.new_status) &&
+    !v.vehicle && typeof v.endorsement==="string" && marker.test(v.endorsement));
+};
+const normPerson = name => typeof name === "string" ? name.normalize("NFKC").replace(/\s+/g," ").trim().toUpperCase() : "";
+const people = item => {
+  if (!item.insured || (item.insured.co_insured !== undefined &&
+      !Array.isArray(item.insured.co_insured))) return [];
+  return [item.insured.name,...(item.insured.co_insured??[]).map(p=>p?.name)].map(normPerson);
+};
+const personTokens = name => typeof name === "string" ?
+  name.normalize("NFKC").toUpperCase()
+    .replace(/[.,'’\x60\-_/\\()[\]{}:;!?"“”‘]/g," ")
+    .split(/\s+/).filter(Boolean).sort() : [];
+const matchPeople = (first,second) => {
+  if (!Array.isArray(first)||!Array.isArray(second)||!first.length||
+      first.length!==second.length||first.length>8) return false;
+  const left=first.map(personTokens),right=second.map(personTokens);
+  const key=tokens=>tokens.join(" ");
+  if(left.some(tokens=>!tokens.length||key(tokens).length>120)||
+     right.some(tokens=>!tokens.length||key(tokens).length>120)) return false;
+  if(new Set(left.map(key)).size!==left.length||
+     new Set(right.map(key)).size!==right.length) return false;
+  const l=left.map(key).sort(),r=right.map(key).sort();
+  return l.every((value,index)=>value===r[index]);
+};
+const transactionTypes = item => {const names=item.policy_change?.transaction_types??[];const action=String(item.policy_change?.requested_action??"");return {cancel:names.includes("CANCELLATION")||/cancell?/i.test(action),name:names.includes("NAME_CHANGE")||/name.change/i.test(action),payment:names.includes("PAYMENT_CHANGE")||/payment.change/i.test(action)}};
 const signatureKeys = [
   "signed", "signed_verified_at", "signed_document_id", "signed_logical_document_id",
   "signed_evidence_document_type", "signed_evidence_start_page", "signed_evidence_end_page",
 ];
+const isSignedNewBusiness = item => ["new_auto","new_home","new_condo","new_tenant"].includes(item.case_type);
 const clearSignature = (item) => {
   const next = { ...item, signed: false };
   for (const key of signatureKeys) if (key !== "signed") delete next[key];
-  if ((next.case_type === "new_auto" || next.case_type === "new_home") && next.status === "keyed") next.status = "incomplete";
+  if (isSignedNewBusiness(next) && next.status === "keyed") next.status = "incomplete";
   return next;
 };
 const signatureError = (message, status = 409) => Object.assign(new Error(message), { status });
@@ -41,17 +96,27 @@ function cachedSourceHash(filePath) {
 }
 
 export class LocalRepositories {
-  constructor(db, paths) { this.db = db; this.paths = paths; }
+  constructor(db, paths) { this.db = db; this.paths = paths; this.includeIncompleteImports=false; }
+  // Synchronous importer lifecycle only. Restore access before any request can run.
+  withIncompleteImportAccess(action) {
+    const previous=this.includeIncompleteImports;
+    this.includeIncompleteImports=true;
+    try { return action(); } finally { this.includeIncompleteImports=previous; }
+  }
+  assertCaseAvailable(id) {
+    if(!this.includeIncompleteImports && this.db.prepare("SELECT 1 FROM cases WHERE id=? AND EXISTS (SELECT 1 FROM import_recovery r WHERE r.reserved_case_id=cases.id AND (r.import_status<>'complete' OR NOT EXISTS (SELECT 1 FROM imported_packages p WHERE p.package_id=r.package_id AND p.imported_case_id=cases.id)))").get(safeId(id)))
+      throw Object.assign(new Error("Import is incomplete. Open import recovery for review."),{status:409});
+  }
 
   caseSummary(row) { return { id: row.id, label: row.label, insuredName: row.insured_name, caseType: row.case_type, carrier: row.carrier, policyNumber: row.policy_number, quoteNumber: row.quote_number, status: row.status, archived: Boolean(row.archived), createdAt: row.created_at, updatedAt: row.updated_at }; }
   listCases(search = "", archived = false) {
     const needle = `%${search.trim()}%`;
-    return this.db.prepare(`SELECT id,label,insured_name,case_type,carrier,policy_number,quote_number,status,archived,created_at,updated_at FROM cases WHERE deleted_at IS NULL AND archived=? AND (?='' OR insured_name LIKE ? OR policy_number LIKE ? OR quote_number LIKE ? OR vin LIKE ? OR client_code LIKE ?) ORDER BY created_at DESC, id DESC`)
+    return this.db.prepare(`SELECT id,label,insured_name,case_type,carrier,policy_number,quote_number,status,archived,created_at,updated_at FROM cases WHERE deleted_at IS NULL AND NOT EXISTS (SELECT 1 FROM import_recovery r WHERE r.reserved_case_id=cases.id AND (r.import_status<>'complete' OR NOT EXISTS (SELECT 1 FROM imported_packages p WHERE p.package_id=r.package_id AND p.imported_case_id=cases.id))) AND archived=? AND (?='' OR insured_name LIKE ? OR policy_number LIKE ? OR quote_number LIKE ? OR vin LIKE ? OR client_code LIKE ?) ORDER BY created_at DESC, id DESC`)
       .all(archived ? 1 : 0, search.trim(), needle, needle, needle, needle, needle).map((row) => this.caseSummary(row));
   }
-  getCase(id) { const row = this.db.prepare("SELECT * FROM cases WHERE id=? AND deleted_at IS NULL").get(safeId(id)); return row ? { ...parse(row.case_json), label: row.label, status: row.status } : null; }
+  getCase(id) { if(!this.includeIncompleteImports && this.db.prepare("SELECT 1 FROM cases WHERE id=? AND EXISTS (SELECT 1 FROM import_recovery r WHERE r.reserved_case_id=cases.id AND (r.import_status<>'complete' OR NOT EXISTS (SELECT 1 FROM imported_packages p WHERE p.package_id=r.package_id AND p.imported_case_id=cases.id)))").get(safeId(id)))return null; const row = this.db.prepare("SELECT * FROM cases WHERE id=? AND deleted_at IS NULL").get(safeId(id)); return row ? { ...parse(row.case_json), label: row.label, status: row.status } : null; }
   upsertCase(data, action = "UPDATE_CASE", { trustedSignature = false } = {}) {
-    let item = { ...data.case }; const id = safeId(item.case_id); const stamp = now(); const vehicle = item.vehicles?.[0];
+    let item = { ...data.case }; const id = safeId(item.case_id); const stamp = now(); const vehicle = item.vehicles?.[0]; this.assertCaseAvailable(id);
     // Signed confirmation is server-owned. Ordinary PUT/autosave/JSON imports
     // cannot set or replace a verified signature reference.
     if (!trustedSignature) {
@@ -65,11 +130,70 @@ export class LocalRepositories {
           item = clearSignature(item);
           audit(this.db, "SIGNED_EVIDENCE_INVALID", { caseId: id, details: { reason: "invalid-on-save" } });
         }
+        if (stored[namesKey] === undefined) delete item[namesKey];
+        else item[namesKey] = stored[namesKey];
+        if (item[namesKey] && !this.namedInsuredComparisonStillValid(item)) {
+          delete item[namesKey];
+          audit(this.db,"INSURED_NAMES_EVIDENCE_INVALID",{caseId:id});
+        }
+        if(stored[opcf43KeyName]===undefined)delete item[opcf43KeyName];
+        else item[opcf43KeyName]=stored[opcf43KeyName];
+        if(item[opcf43KeyName]&&!this.intakeOpcf43TargetStillValid(item)){
+          delete item[opcf43KeyName];
+          audit(this.db,"OPCF43_TARGET_INVALID",{caseId:id,details:{reason:"vehicle-or-selection-changed"}});
+        }
+        for (const prop of [proofKeyName,discountKeyName,warningsKeyName,"keyin_date_evidence"]) {
+          if (stored[prop] === undefined) delete item[prop]; else item[prop] = stored[prop];
+        }
+        item.same_day_signature_override=stored.same_day_signature_override;
+        if ((item[proofKeyName]??[]).some(proof=>!this.intakeProofStillValid(item,proof))) {
+          item[proofKeyName]=(item[proofKeyName]??[]).filter(proof=>this.intakeProofStillValid(item,proof));
+          audit(this.db,"INTAKE_PROOF_REVOKED",{caseId:id,details:{reason:"case-fields-or-evidence-changed"}});
+        }
+        // Authorization is server-owned: JSON import/autosave cannot fabricate it.
+        if (stored[authorizationKey] === undefined) delete item[authorizationKey];
+        else item[authorizationKey] = stored[authorizationKey];
+        if (item[authorizationKey] && !this.transactionAuthorizationStillValid(item)) {
+          delete item[authorizationKey];
+          if (item.status === "keyed") item.status = "incomplete";
+          audit(this.db, "TRANSACTION_AUTH_INVALID", { caseId: id, details: { reason: "invalid-on-save" } });
+        }
       } else {
         item = clearSignature(item);
+        delete item[authorizationKey];
+        delete item[namesKey];
+        delete item[proofKeyName];
+        delete item[discountKeyName];
+        delete item[warningsKeyName];
+        delete item[opcf43KeyName];
+        delete item.keyin_date_evidence;
+        delete item.same_day_signature_override;
       }
-      if ((item.case_type === "new_auto" || item.case_type === "new_home") && item.status === "keyed" && !item.signed) {
+      if (isSignedNewBusiness(item) && item.status === "keyed" && !item.signed) {
         throw signatureError("Signed application verification is required before marking this case KEYED.");
+      }
+    }
+    if(action==="IMPORT_CASE"||item.same_day_signature_override?.context!==sameDaySignatureContext(item))
+      delete item.same_day_signature_override;
+    // Date policy constrains new readiness actions, never draft/import/history writes.
+    const previousDateCase=this.getCase(id);
+    if(action!=="IMPORT_CASE"&&["ready_to_key_in","keyed"].includes(item.status)){
+      const stops=opcf43UsedVehicleStops(item);
+      if(stops.length){if(previousDateCase?.status!==item.status)throw signatureError(stops.map(issue=>issue.message).join(" | "),409);if(item.status==="ready_to_key_in")item.status="needs_confirmation";}
+    }
+    if(isDateReviewedNewBusiness(item) && action!=="IMPORT_CASE" &&
+      ["ready_to_key_in","keyed"].includes(item.status)) {
+      const dates=reviewKeyInDates(item,this.listDocuments(id));
+      if(!dates.can_continue) {
+        if(previousDateCase?.status!==item.status)throw signatureError("Key-in date review: "+dates.findings.filter(row=>row.same_day_acknowledgment_required||!["PASS","REVIEW"].includes(row.status)).map(row=>row.message).join(" | "),409);
+        if(item.status==="ready_to_key_in")item.status="needs_confirmation";
+      }
+    }
+    if(action!=="IMPORT_CASE"&&(item.status==="ready_to_key_in"||(item.status==="keyed"&&previousDateCase?.status!==item.status))){
+      const blockers=keyInCompletionBlockers(item,this.listDocuments(id));
+      if(blockers.length){
+        if(previousDateCase?.status!==item.status)throw signatureError(blockers.join(" | "),409);
+        item.status="needs_confirmation";
       }
     }
     this.db.prepare(`INSERT INTO cases(id,label,insured_name,case_type,carrier,policy_number,quote_number,vin,client_code,status,case_json,archived,created_at,updated_at)
@@ -95,9 +219,13 @@ export class LocalRepositories {
     return this.logicalDocuments(physicalFileId);
   }
   listDocuments(caseId) { return this.db.prepare("SELECT id,original_filename,stored_filename,record_json FROM documents WHERE case_id=? AND deleted_at IS NULL ORDER BY uploaded_at").all(safeId(caseId)).map((row) => { const compacted = compactPackageRecord(parse(row.record_json)); const record = compacted.record; const file = this.documentPath(row.id); const currentSourceHash = file ? cachedSourceHash(file.path) : "MISSING";
-    // Legacy uploads are bound to an immutable document id; keep the baseline in memory only.
-    // (No read-time UPDATE: a read must not write, and the hash cache makes recompute cheap.)
-    if (!record.sourceHash) record.sourceHash = currentSourceHash;
+    // A current checksum authenticates only today's file, not any old extraction.
+    // Keep the stored record unchanged and surface the original for review.
+    if (!record.sourceHash && hasLegacyExtraction(record)) {
+      record.state = "NEEDS_REVIEW";
+      record.staleExtraction = true;
+      record.error = "Original source was not verified for older extracted data. Replace with the current original and extract again before use.";
+    } else if (!record.sourceHash && currentSourceHash !== "MISSING") record.sourceHash = currentSourceHash;
     // Read path must not write: missing logical documents are backfilled by the
     // one-time migrateLogicalDocuments() at server startup. Return whatever the
     // table has (possibly empty) instead of synthesizing rows on read.
@@ -109,7 +237,7 @@ export class LocalRepositories {
   // match the bytes on disk, including after a restart or external modification.
   signatureReference(caseItem, documentId, logicalDocumentId) {
     if (!documentId) return null;
-    const expected = caseItem.case_type === "new_auto" ? "AUTO_APPLICATION" : caseItem.case_type === "new_home" ? "HAB_APPLICATION" : null;
+    const expected = caseItem.case_type === "new_auto" ? "AUTO_APPLICATION" : isSignedNewBusiness(caseItem) ? "HAB_APPLICATION" : null;
     if (!expected) return null;
     const row = this.db.prepare("SELECT * FROM documents WHERE id=? AND case_id=? AND deleted_at IS NULL").get(safeId(documentId, "document id"), caseItem.case_id);
     if (!row) return null;
@@ -142,12 +270,438 @@ export class LocalRepositories {
     )) return false;
     return true;
   }
+  evidenceReference(item, documentId, logicalDocumentId, allowed) {
+    if (!documentId) return null;
+    const row=this.getDocument(documentId);
+    if (!row || row.case_id!==item.case_id) return null;
+    const file=this.documentPath(documentId);
+    if (!file) return null;
+    const record=parse(row.record_json);
+    const checksum=createHash("sha256").update(readFileSync(file.path)).digest("hex");
+    if (!record.sourceHash || record.staleExtraction || record.sourceHash!==checksum) return null;
+    const sections=this.logicalDocuments(documentId);
+    if (logicalDocumentId) {
+      const sec=sections.find(x=>x.id===logicalDocumentId&&x.presenceStatus==="FOUND"&&allowed.includes(x.documentType));
+      if (!sec || (record.withdrawnSectionRanges??[]).some(r=>(sec.startPage??1)<=r.endPage&&(sec.endPage??sec.startPage??1)>=r.startPage)) return null;
+      return {documentId,logicalDocumentId,type:sec.documentType,hash:checksum,startPage:sec.startPage,endPage:sec.endPage};
+    }
+    if (sections.length || !allowed.includes(record.documentType) || record.withdrawnSectionRanges?.length) return null;
+    return {documentId,type:record.documentType,hash:checksum};
+  }
+  namedInsuredComparisonStillValid(item) {
+    const data=item.named_insured_comparison;
+    if (!data || !data.confirmed_at || !data.confirmed_by || !item.signed || !this.signedEvidenceStillValid(item)) return false;
+    const app=this.evidenceReference(item,data.application?.document_id,data.application?.logical_document_id,[item.case_type==="new_auto"?"AUTO_APPLICATION":"HAB_APPLICATION"]);
+    const quote=this.evidenceReference(item,data.quote?.document_id,data.quote?.logical_document_id,[item.case_type==="new_auto"?"AUTO_QUOTE":"HAB_QUOTE"]);
+    const matched=(saved,live)=>Boolean(saved&&live&&saved.source_sha256===live.hash&&saved.document_type===live.type&&saved.start_page===live.startPage&&saved.end_page===live.endPage&&saved.logical_document_id===live.logicalDocumentId);
+    const a=(data.application_names??[]).map(normPerson),b=(data.quote_names??[]).map(normPerson);
+    return matched(data.application,app)&&matched(data.quote,quote)&&app.documentId===item.signed_document_id&&app.logicalDocumentId===item.signed_logical_document_id&&matchPeople(a,a)&&matchPeople(b,b);
+  }
+  saveNamedInsuredComparison(caseId,request,actor="Local Broker") {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const item=this.getCase(safeId(caseId));if(!item)throw signatureError("Case not found.",404);
+      if (!isSignedNewBusiness(item))throw signatureError("New Business only.",400);
+      const next={...item};
+      if(request.verified===false) delete next.named_insured_comparison;
+      else {
+        if(!item.signed||!this.signedEvidenceStillValid(item))throw signatureError("Verify signed application first.");
+        const app=this.evidenceReference(item,request.applicationDocumentId,request.applicationLogicalDocumentId,[item.case_type==="new_auto"?"AUTO_APPLICATION":"HAB_APPLICATION"]);
+        const quote=this.evidenceReference(item,request.quoteDocumentId,request.quoteLogicalDocumentId,[item.case_type==="new_auto"?"AUTO_QUOTE":"HAB_QUOTE"]);
+        if(!app||!quote||app.documentId!==item.signed_document_id||app.logicalDocumentId!==item.signed_logical_document_id)throw signatureError("Choose the verified Application and an active Quote.");
+        const a=request.applicationNames,b=request.quoteNames;
+        if(!Array.isArray(a)||!Array.isArray(b)||!matchPeople(a.map(normPerson),a.map(normPerson))||!matchPeople(b.map(normPerson),b.map(normPerson))||a.length>8||b.length>8)throw signatureError("Provide unique document-specific named insured names.",400);
+        const binding=x=>({document_id:x.documentId,logical_document_id:x.logicalDocumentId,document_type:x.type,source_sha256:x.hash,start_page:x.startPage,end_page:x.endPage});
+        next.named_insured_comparison={application:binding(app),quote:binding(quote),application_names:a.map(x=>x.trim()),quote_names:b.map(x=>x.trim()),confirmed_at:now(),confirmed_by:actor};
+      }
+      this.upsertCase({case:next},"UPDATE_CASE",{trustedSignature:true});
+      audit(this.db,request.verified===false?"INSURED_NAMES_REVOKED":"INSURED_NAMES_COMPARED",{caseId,details:{actor}});
+      this.db.exec("COMMIT");return this.getCase(caseId);
+    }catch(e){this.db.exec("ROLLBACK");throw e}
+  }
+  intakeOpcf43TargetStillValid(item) {
+    const saved=item.intake_opcf43_vehicle_target;
+    const vehicles=item.vehicles??[];
+    if(!saved || !saved.verified_at || !saved.verified_by ||
+      !saved.vehicle_key || !saved.vehicle_vin ||
+      vehicles.length<2 || !selectedPolicyOpcf43(item) ||
+      !validSubjects(supportedVehicles(item)))return false;
+    return vehicles.filter(vehicle=>
+      String(vehicle.id||vehicle.vin||"").trim().toUpperCase()===saved.vehicle_key.toUpperCase() &&
+      String(vehicle.vin||"").trim().toUpperCase()===saved.vehicle_vin.toUpperCase()).length===1;
+  }
+  intakeOpcf43ProofTargetMatches(item, subject) {
+    if (supportedVehicles(item).length < 2 || !selectedPolicyOpcf43(item)) return true;
+    return this.intakeOpcf43TargetStillValid(item) &&
+      item.intake_opcf43_vehicle_target.vehicle_key.toUpperCase() === String(subject).toUpperCase();
+  }
+  saveIntakeOpcf43Target(caseId,request,actor="Local Broker") {
+    this.db.exec("BEGIN IMMEDIATE");
+    try{
+      const item=this.getCase(safeId(caseId));
+      if(!item)throw signatureError("Case not found.",404);
+      const next={...item};
+      if(request?.verified===false){
+        delete next.intake_opcf43_vehicle_target;
+      }else{
+        const key=String(request?.vehicleKey??"").trim();
+        const vehicles=item.vehicles??[],keys=supportedVehicles(item);
+        if(!selectedPolicyOpcf43(item) || vehicles.length<2 ||
+          !validSubjects(keys))throw signatureError("Select policy-level OPCF 43 on a valid multi-vehicle case first.",409);
+        const matching=vehicles.filter(vehicle=>
+          String(vehicle.id||vehicle.vin||"").trim().toUpperCase()===key.toUpperCase());
+        if(matching.length!==1 || !String(matching[0].vin||"").trim())
+          throw signatureError("OPCF 43 requires one specific rated vehicle with a VIN.",409);
+        next.intake_opcf43_vehicle_target={
+          vehicle_key:String(matching[0].id||matching[0].vin).trim(),
+          vehicle_vin:String(matching[0].vin).trim().toUpperCase(),
+          verified_at:now(),verified_by:actor
+        };
+      }
+      const proofs=next[proofKeyName]??[];
+      const live=proofs.filter(proof=>proof.purpose!=="OPCF43" || this.intakeProofStillValid(next,proof));
+      if (live.length!==proofs.length) {
+        next[proofKeyName]=live;
+        audit(this.db,"INTAKE_PROOF_REVOKED",{caseId,details:{reason:"opcf43-target-changed"}});
+      }
+      this.upsertCase({case:next},"UPDATE_CASE",{trustedSignature:true});
+      audit(this.db,request?.verified===false?"OPCF43_TARGET_REVOKED":"OPCF43_TARGET_ASSIGNED",{
+        caseId,details:{actor,vehicle:next.intake_opcf43_vehicle_target?.vehicle_key??null}});
+      this.db.exec("COMMIT");return this.getCase(caseId);
+    }catch(e){this.db.exec("ROLLBACK");throw e}
+  }
+  intakeProofStillValid(item,proof) {
+    const types=supportDocs[proof?.purpose]?.[proof?.code];
+    if (!types || !proof?.verified_at || !proof?.verified_by || !proof.subject_key) return false;
+    const vehicleKeys=supportedVehicles(item),driverKeys=supportedPeople(item);
+    const targets=proof.purpose==="DISCOUNT" && discountSubjects[proof.code]==="DRIVER"?driverKeys:vehicleKeys;
+    if (!validSubjects(targets) || !targets.some(value=>value.toUpperCase()===String(proof.subject_key).toUpperCase())) return false;
+    if (proof.purpose==="OPCF43" && !this.intakeOpcf43ProofTargetMatches(item,proof.subject_key)) return false;
+    const ref=this.evidenceReference(item,proof.document_id,proof.logical_document_id,types);
+    if (!ref || ref.hash!==proof.source_sha256 || ref.type!==proof.document_type ||
+      ref.logicalDocumentId!==proof.logical_document_id ||
+      ref.startPage!==proof.start_page || ref.endPage!==proof.end_page) return false;
+    if(proof.purpose==="OPCF43")return opcf43BillOfSaleValid(item,proof,this.listDocuments(item.case_id));
+    if (proof.purpose!=="SIGNED_OPCF") return true;
+    const people= [item.insured?.name,...(item.insured?.co_insured??[]).map(p=>p?.name)].map(normPerson);
+    return Boolean(ref.logicalDocumentId && Number.isInteger(proof.signature_page) &&
+      Number.isInteger(ref.startPage)&&Number.isInteger(ref.endPage) &&
+      proof.signature_page>=ref.startPage && proof.signature_page<=ref.endPage &&
+      people.some(person=>matchPeople([person],[proof.signer_name])));
+  }
+  saveIntakeProof(caseId,request,actor="Local Broker") {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const item=this.getCase(safeId(caseId)); if(!item)throw signatureError("Case not found.",404);
+      const purpose=String(request?.purpose??""),code=String(request?.code??"").toUpperCase(),
+        requestedSubject=String(request?.subjectKey??"").trim(),types=supportDocs[purpose]?.[code];
+      const targetType=purpose==="DISCOUNT"&&discountSubjects[code]==="DRIVER"?"DRIVER":"VEHICLE";
+      const possibleTargets=targetType==="DRIVER"?supportedPeople(item):supportedVehicles(item);
+      if(!types||!requestedSubject||!validSubjects(possibleTargets))
+        throw signatureError("Invalid evidence purpose or ambiguous current evidence subject.",400);
+      const opcfVehicle=purpose==="OPCF43"?currentOpcf43Vehicle(item,requestedSubject):undefined;
+      const subject=opcfVehicle?String(opcfVehicle.id||opcfVehicle.vin).trim():possibleTargets.find(x=>x.toUpperCase()===requestedSubject.toUpperCase())??requestedSubject;
+      const identity=purpose+"|"+code+"|"+subject.toUpperCase();
+      const before=item.intake_support_evidence??[];
+      const next={...item,intake_support_evidence:before.filter(p=>supportIdentity(p)!==identity)};
+      if(request.action==="verify") {
+        const target=purpose==="DISCOUNT"&&discountSubjects[code]==="DRIVER"?
+          supportedPeople(item):supportedVehicles(item);
+        if(!target.some(value=>value.toUpperCase()===subject.toUpperCase()))
+          throw signatureError("Evidence must match an active vehicle or driver.",400);
+        if(purpose==="OPCF43" && !this.intakeOpcf43ProofTargetMatches(item,subject))
+          throw signatureError(this.intakeOpcf43TargetStillValid(item) ?
+            "OPCF 43 supporting evidence must match the saved target vehicle." :
+            "Save the selected OPCF 43 vehicle before verifying its supporting document.",409);
+        if(request.confirmed!==true)throw signatureError("Broker must explicitly verify the supporting document.",400);
+        const ref=this.evidenceReference(item,request.documentId,request.logicalDocumentId,types);
+        if(!ref || !ref.logicalDocumentId)throw signatureError("Select an active, hashed and classified document section.",409);
+        if (next.intake_support_evidence.some(p=>p.purpose===purpose&&p.code===code&&
+          p.document_id===ref.documentId&&p.logical_document_id===ref.logicalDocumentId&&
+          String(p.subject_key).toUpperCase()!==subject.toUpperCase()))
+          throw signatureError("One document section cannot prove the same endorsement or discount for different subjects.",409);
+        let vehicleVin;
+        if(purpose==="OPCF43"){
+          const vehicle=currentOpcf43Vehicle(item,subject);
+          if(!vehicle||!opcf43SourceMatchesVehicle(item,subject,this.listDocuments(caseId),ref.documentId,ref.logicalDocumentId))throw signatureError("Bill of Sale must be explicitly associated with this unique current vehicle and VIN; unassigned or another vehicle's evidence is not verified.",409);
+          vehicleVin=String(vehicle.vin).trim().toUpperCase();
+        }
+        const proof={
+          purpose,code,subject_key:subject,...(vehicleVin?{vehicle_vin:vehicleVin}:{}),document_id:ref.documentId,
+          logical_document_id:ref.logicalDocumentId,document_type:ref.type,source_sha256:ref.hash,
+          start_page:ref.startPage,end_page:ref.endPage,verified_at:now(),verified_by:actor
+        };
+        if(purpose==="SIGNED_OPCF"){
+          const name=String(request.signerName??"").trim(),page=request.signaturePage;
+          const allowed=people(item);
+          if(!allowed.some(person=>matchPeople([person],[name]))||!name||!Number.isInteger(page)||
+            !Number.isInteger(ref.startPage)||!Number.isInteger(ref.endPage)||
+            page<ref.startPage||page>ref.endPage)
+            throw signatureError("Signed OPCF needs the named policyholder's manually confirmed signature page.",409);
+          proof.signer_name=name;proof.signature_page=page;
+        }
+        next.intake_support_evidence.push(proof);
+      } else if(request.action!=="revoke")throw signatureError("Unknown evidence action.",400);
+      this.upsertCase({case:next},"UPDATE_CASE",{trustedSignature:true});
+      audit(this.db,request.action==="verify"?"INTAKE_PROOF_VERIFIED":"INTAKE_PROOF_REVOKED",{
+        caseId,documentId:request.documentId??null,details:{purpose,code,subject,actor}});
+      this.db.exec("COMMIT");return this.getCase(caseId);
+    }catch(e){this.db.exec("ROLLBACK");throw e}
+  }
+  saveIntakeDiscountReview(caseId,request,actor="Local Broker") {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const item=this.getCase(safeId(caseId));if(!item)throw signatureError("Case not found.",404);
+      if(!["new_auto","auto_policy_change"].includes(item.case_type))
+        throw signatureError("Discount review is for Auto submissions.",400);
+      const input=request?.selections;
+      if(!Array.isArray(input)||input.length>60)throw signatureError("Discount selections must be an array.",400);
+      const selections=[],seen=new Set();
+      for(const entry of input){
+        const kind=String(entry?.kind??""),key=String(entry?.subject_key??"").trim();
+        const targetType=discountSubjects[kind];
+        if(!targetType)throw signatureError("Unknown discount category.",400);
+        const available=targetType==="DRIVER"?supportedPeople(item):supportedVehicles(item);
+        const canonical=available.find(value=>value.toUpperCase()===key.toUpperCase());
+        if(!validSubjects(available)||!canonical||seen.has(kind+"|"+canonical.toUpperCase()))
+          throw signatureError("Discount must refer to one distinct current driver or vehicle.",409);
+        seen.add(kind+"|"+canonical.toUpperCase());selections.push({kind,subject_key:canonical});
+      }
+      const next={...item,intake_discount_review:{reviewed_at:now(),reviewed_by:actor,selections}};
+      this.upsertCase({case:next},"UPDATE_CASE",{trustedSignature:true});
+      audit(this.db,"INTAKE_DISCOUNTS_REVIEWED",{caseId,details:{actor,selections}});
+      this.db.exec("COMMIT");return this.getCase(caseId);
+    }catch(e){this.db.exec("ROLLBACK");throw e}
+  }
+  saveKeyInDateEvidence(caseId,request,actor="Local Broker") {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const item=this.getCase(safeId(caseId));
+      if(!item||!isDateReviewedNewBusiness(item))throw signatureError("Date review requires an existing Auto/Home/Condo/Tenant new-business Case.",400);
+      const next={...item,keyin_date_evidence:[...(item.keyin_date_evidence??[])]};
+      if(request.action==="override_same_day") {
+        const findings=reviewKeyInDates(item,this.listDocuments(caseId)).findings;
+        const hardStop=findings.find(row=>row.kind==="signature"&&row.days===0&&row.status==="STOP");
+        if(hardStop)throw signatureError(hardStop.message,409);
+        const finding=findings.find(row=>row.same_day_acknowledgment_required);
+        const reason=typeof request.reason==="string"?request.reason.trim():"";
+        const context=sameDaySignatureContext(item);
+        if(!finding||request.context!==context||!reason||reason.length>500)
+          throw signatureError("Confirm the current same-day warning and enter a reason (1–500 characters).",409);
+        next.same_day_signature_override={context,reason,verified_at:now(),verified_by:actor};
+        audit(this.db,"KEYIN_SAME_DAY_OVERRIDE",{caseId,details:{reason,date:finding.actual_date,effectiveDate:finding.effective_date}});
+      } else if(request.action==="revoke") {
+        if(!next.keyin_date_evidence.some(row=>row.id===request.id))throw signatureError("Date evidence record not found.",409);
+        next.keyin_date_evidence=next.keyin_date_evidence.filter(row=>row.id!==request.id);
+      } else {
+        const kind=request.kind,signerMode=kind==="signature"&&request.required_signers!==undefined;
+        if(request.required_signers!==undefined&&!signerMode)throw signatureError("Required signer dates apply only to application signing.",400);
+        if(request.action!=="verify"||!["signature","quote","mvr"].includes(kind)||request.same_policy!==true||
+          (!signerMode&&!businessDate(request.date,kind)))throw signatureError("Verify the actual date and that the original belongs to this policy; use YYYY-MM-DD or an offset-qualified completed-signature timestamp.",400);
+        if(kind==="mvr"&&!autoMvrContext(item,this.listDocuments(caseId)).applicable)throw signatureError("MVR date review does not apply to Home.",400);
+        const ref=this.evidenceReference(item,request.documentId,request.logicalDocumentId,keyInDateTypes(item,kind));
+        if(!ref||!ref.logicalDocumentId)throw signatureError("Select this Case's active, hashed source section.",409);
+        const page=request.evidence_page;
+        if(!Number.isInteger(page)||page<(ref.startPage??1)||page>(ref.endPage??ref.startPage??1))throw signatureError("Evidence page must be inside the selected section.",400);
+        let signatureApplication,requiredSigners;
+        if(signerMode) {
+          const expected=item.case_type==="new_auto"?"AUTO_APPLICATION":"HAB_APPLICATION";
+          if(ref.type!==expected||(item.signed&&(item.signed_document_id!==ref.documentId||item.signed_logical_document_id!==ref.logicalDocumentId||!this.signedEvidenceStillValid(item))))throw signatureError("Choose the current application itself as the required-signer roster source.",409);
+          signatureApplication={document_id:ref.documentId,logical_document_id:ref.logicalDocumentId,document_type:ref.type,source_sha256:ref.hash,start_page:ref.startPage,end_page:ref.endPage};
+          const input=request.required_signers;
+          if(!input||input.roster_confirmed!==true||!Array.isArray(input.names)||!input.names.length||input.names.length>16||
+            input.names.some(name=>typeof name!=="string"||!name.trim()||name.length>200)||
+            new Set(input.names.map(signerNameKey)).size!==input.names.length||!Array.isArray(input.entries)||input.entries.length>64)throw signatureError("Confirm the complete, unique required-signer list from this application; do not infer it from optional signatures or Case names.",400);
+          const names=input.names.map(name=>name.trim()),entries=[],optionalNames=[];
+          for(const entry of input.entries){
+            if(!entry||typeof entry.name!=="string"||!entry.name.trim()||entry.name.length>200||typeof entry.completed!=="boolean")throw signatureError("Identify each signer and whether actual signing is complete.",400);
+            const name=entry.name.trim(),required=names.some(value=>signerNameKey(value)===signerNameKey(name));
+            if(!required){if(entry.required!==false)throw signatureError("Identify an extra signature as optional or include it in the checked required-signer list.",409);optionalNames.push(name);continue;}
+            if(entry.required===false)throw signatureError("A required signer cannot also be marked optional.",409);
+            const date=entry.completed?String(entry.date??""):"";
+            if(date&&!businessDate(date,"signature"))throw signatureError("Use an actual completed signature date or offset-qualified timestamp; leave an unknown date blank.",400);
+            let evidence={};
+            if(entry.completed&&date){
+              const proof=this.evidenceReference(item,entry.documentId,entry.logicalDocumentId,keyInDateTypes(item,"signature"));
+              if(entry.same_application!==true||!proof||!proof.logicalDocumentId||
+                (proof.type!=="OTHER"&&(proof.documentId!==ref.documentId||proof.logicalDocumentId!==ref.logicalDocumentId)))throw signatureError("Confirm this signer date from the same current application or its explicitly linked signing audit.",409);
+              if(!Number.isInteger(entry.evidence_page)||entry.evidence_page<(proof.startPage??1)||entry.evidence_page>(proof.endPage??proof.startPage??1))throw signatureError("Signer date page must be inside its source section.",400);
+              evidence={document_id:proof.documentId,logical_document_id:proof.logicalDocumentId,document_type:proof.type,source_sha256:proof.hash,start_page:proof.startPage,end_page:proof.endPage,evidence_page:entry.evidence_page,same_application:true};
+            }
+            entries.push({name,completed:entry.completed,date,...evidence});
+          }
+          requiredSigners={names,roster_confirmed:true,entries,...(optionalNames.length?{optional_names:[...new Set(optionalNames)]}:{})};
+        } else if(kind==="signature") {
+          if(item.signed!==true||!this.signedEvidenceStillValid(item)||request.completed_signature!==true)throw signatureError("Verify the actual completed signature in this Case's current signed application, not a draft, planned date or verification timestamp.",409);
+          if(ref.type==="OTHER"?request.signature_audit_confirmed!==true:
+            item.signed_document_id!==ref.documentId||item.signed_logical_document_id!==ref.logicalDocumentId)throw signatureError("Confirm this signing audit belongs to the current verified signed application; an audit date never verifies signing by itself.",409);
+          const app=this.evidenceReference(item,item.signed_document_id,item.signed_logical_document_id,[item.case_type==="new_auto"?"AUTO_APPLICATION":"HAB_APPLICATION"]);
+          if(!app)throw signatureError("Current signed application evidence is unavailable.",409);
+          signatureApplication={document_id:app.documentId,logical_document_id:app.logicalDocumentId,document_type:app.type,source_sha256:app.hash,start_page:app.startPage,end_page:app.endPage};
+        }
+        let driver;
+        if(kind==="mvr") {
+          const matching=(item.drivers??[]).filter(d=>dateDriverKey(d)===request.driver_key);
+          if(matching.length!==1||request.driver_confirmed!==true)throw signatureError("Confirm the actual pulled date for one uniquely identified applicable driver.",409);
+          driver=matching[0];
+          const record=this.listDocuments(caseId).find(r=>r.id===ref.documentId);
+          if(!mvrDriverEvidenceAgrees(record,ref.logicalDocumentId,driver))throw signatureError("MVR section belongs to a different driver or contains a conflicting licence number. Review the original.",409);
+        }
+        const row={id:randomUUID(),kind,date:signerMode?"":request.date,evidence_page:page,same_policy:true,policy_identity:datePolicyIdentity(item),
+          ...(kind==="mvr"&&item.case_type!=="new_auto"?{auto_policy_context:autoMvrContext(item,this.listDocuments(caseId)).identity}:{}),
+          document_id:ref.documentId,logical_document_id:ref.logicalDocumentId,document_type:ref.type,
+          source_sha256:ref.hash,start_page:ref.startPage,end_page:ref.endPage,
+          ...(driver?{driver_key:dateDriverKey(driver),driver_identity:dateDriverIdentity(driver)}:{}),
+          ...(kind==="signature"?{...(requiredSigners?{required_signers:requiredSigners}:{completed_signature:true}),signature_audit:ref.type==="OTHER",signature_application:signatureApplication}:{}),verified_at:now(),verified_by:actor};
+        const same=old=>old.kind===kind&&old.driver_key===row.driver_key&&old.document_id===row.document_id&&old.logical_document_id===row.logical_document_id&&old.evidence_page===page&&Boolean(old.required_signers)===signerMode;
+        const previous=next.keyin_date_evidence.filter(same);
+        if(next.keyin_date_evidence.length>=128&&!previous.length)throw signatureError("Review existing date sources before adding more.",409);
+        next.keyin_date_evidence=[...next.keyin_date_evidence.filter(old=>!same(old)),row];
+        audit(this.db,"KEYIN_DATE_CONFIRMED",{caseId,details:{kind,source:row.document_id,page,previousDates:previous.map(old=>old.date),date:row.date,...(requiredSigners?{requiredSigners,previousRequiredSigners:previous.map(old=>old.required_signers)}:{})}});
+      }
+      // Allow corrections even for historical completed Cases; no readiness action here.
+      this.upsertCase({case:next},"KEYIN_DATE_EVIDENCE",{trustedSignature:true});
+      if(request.action==="revoke")audit(this.db,"KEYIN_DATE_REVOKED",{caseId,details:{id:request.id}});
+      this.db.exec("COMMIT");return this.getCase(caseId);
+    } catch(error){this.db.exec("ROLLBACK");throw error;}
+  }
+
+  saveIntakeWarningFacts(caseId,facts,actor="Local Broker") {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const item=this.getCase(safeId(caseId));if(!item)throw signatureError("Case not found.",404);
+      const issue=String(facts?.quote_issued_date??""),planned=String(facts?.planned_bind_date??"");
+      if((issue&&!isValidDay(issue))||(planned&&!isValidDay(planned))||
+        ![true,false,undefined].includes(facts?.quote_bound))
+        throw signatureError("Quote dates and bound status must be explicitly valid.",400);
+      const damaged=facts?.vehicle_physical_damage??[];
+      if(!Array.isArray(damaged)||damaged.length>50)throw signatureError("Vehicle coverages must be an array.",400);
+      const vehicles=supportedVehicles(item),seen=new Set();
+      for(const entry of damaged){
+        if(!vehicles.includes(entry?.vehicle_key)||seen.has(entry.vehicle_key)||
+          typeof entry.selected!=="boolean")throw signatureError("Physical Damage selection must match a unique vehicle.",400);
+        seen.add(entry.vehicle_key);
+      }
+      const next={...item,intake_warning_facts:{
+        ...(issue?{quote_issued_date:issue}:{}),...(planned?{planned_bind_date:planned}:{}),
+        ...(facts.quote_bound===undefined?{}:{quote_bound:facts.quote_bound}),
+        vehicle_physical_damage:damaged.map(p=>({vehicle_key:p.vehicle_key,selected:p.selected}))
+      }};
+      this.upsertCase({case:next},"UPDATE_CASE",{trustedSignature:true});
+      audit(this.db,"INTAKE_WARNING_FACTS_CONFIRMED",{caseId,details:{actor,vehicle_count:damaged.length}});
+      this.db.exec("COMMIT");return this.getCase(caseId);
+    }catch(e){this.db.exec("ROLLBACK");throw e}
+  }
+  transactionAuthorizationReference(item, documentId, logicalDocumentId) {
+    if (!["auto_policy_change", "home_policy_change"].includes(item.case_type)) return null;
+    if (!documentId) return null;
+    const row = this.getDocument(documentId);
+    if (!row || row.case_id !== item.case_id) return null;
+    const file = this.documentPath(row.id);
+    if (!file) return null;
+    const record = parse(row.record_json);
+    const fingerprint = createHash("sha256").update(readFileSync(file.path)).digest("hex");
+    if (!record.sourceHash || record.sourceHash !== fingerprint || record.staleExtraction) return null;
+    const types = transactionTypes(item);
+    const allowed = types.cancel ? ["CANCELLATION_REQUEST"] :
+      types.name ? ["POLICY_CHANGE", "OPCF_FORM"] :
+      types.payment ? ["PAYMENT_AUTHORIZATION", "POLICY_CHANGE"] :
+      ["POLICY_CHANGE", "OPCF_FORM"];
+    const sections = this.logicalDocuments(row.id);
+    if (logicalDocumentId) {
+      const section = sections.find(s => s.id === logicalDocumentId && s.presenceStatus === "FOUND" && allowed.includes(s.documentType));
+      if (!section) return null;
+      if ((record.withdrawnSectionRanges ?? []).some(r =>
+        (section.startPage ?? 1) <= r.endPage && (section.endPage ?? section.startPage ?? 1) >= r.startPage)) return null;
+      return { documentId, logicalDocumentId, type: section.documentType, hash: fingerprint,
+        startPage: section.startPage, endPage: section.endPage };
+    }
+    if (sections.length && (sections.length > 1 || sections[0].presenceStatus !== "FOUND" || !allowed.includes(sections[0].documentType)))
+      return null;
+    if (!sections.length && !allowed.includes(record.documentType)) return null;
+    if (record.withdrawnSectionRanges?.length) return null;
+    return { documentId, type: sections[0]?.documentType ?? record.documentType, hash: fingerprint };
+  }
+  transactionAuthorizationStillValid(item) {
+    const auth = item.transaction_authorization;
+    if (!auth?.verified) return false;
+    const ref = this.transactionAuthorizationReference(item, auth.document_id, auth.logical_document_id);
+    if(!ref||ref.hash!==auth.source_sha256||ref.type!==auth.document_type||(auth.logical_document_id!==undefined&&(ref.startPage!==auth.start_page||ref.endPage!==auth.end_page)))return false;
+    const types=transactionTypes(item),expected=people(item),required=expected.length>1||types.cancel;
+    if(!matchPeople(expected,expected))return false;
+    if(types.cancel&&(auth.authorization_type!=="CANCELLATION_REQUEST"||auth.document_type!=="CANCELLATION_REQUEST"))return false;
+    if(!required&&!auth.signers?.length)return true;
+    if(!matchPeople(expected,expected)||!Array.isArray(auth.signers)||!matchPeople(auth.signers.map(s=>normPerson(s.name)),expected))return false;
+    const allowed=types.cancel?["CANCELLATION_REQUEST"]:types.name?["POLICY_CHANGE","OPCF_FORM"]:types.payment?["PAYMENT_AUTHORIZATION","POLICY_CHANGE"]:["POLICY_CHANGE","OPCF_FORM"];
+    return auth.signers.every(s=>{const v=this.evidenceReference(item,s.document_id,s.logical_document_id,allowed);return Boolean(s.verified_at&&s.verified_by&&v&&v.logicalDocumentId&&v.hash===s.source_sha256&&v.type===s.document_type&&v.startPage===s.start_page&&v.endPage===s.end_page&&Number.isInteger(s.signature_page)&&Number.isInteger(v.startPage)&&Number.isInteger(v.endPage)&&s.signature_page>=v.startPage&&s.signature_page<=v.endPage)});
+
+  }
+  saveTransactionAuthorization(caseId, requested, actor = "Local Broker") {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const item = this.getCase(safeId(caseId)); if (!item) throw signatureError("Case not found.",404);
+      if (!["auto_policy_change","home_policy_change"].includes(item.case_type))
+        throw signatureError("Authorization is only for policy-change cases.",400);
+      let next = { ...item };
+      if (requested.verified) {
+        const ref = this.transactionAuthorizationReference(item, requested.documentId, requested.logicalDocumentId);
+        if (!ref) throw signatureError("Signed change authorization source is missing, mismatched, stale or withdrawn.");
+        const types=transactionTypes(item),expected=people(item),required=expected.length>1||types.cancel;
+        if(!matchPeople(expected,expected))throw signatureError("Named policyholders must be unique and non-empty.",409);
+        const incoming=requested.signers;
+        if(incoming!==undefined&&!Array.isArray(incoming))throw signatureError("Signer list must be an array.",400);
+        if(required&&(!Array.isArray(incoming)||!matchPeople(incoming.map(s=>normPerson(s.name)),expected)))throw signatureError("Each named policyholder must have a distinct verified signature.",409);
+        const allowed=types.cancel?["CANCELLATION_REQUEST"]:types.name?["POLICY_CHANGE","OPCF_FORM"]:types.payment?["PAYMENT_AUTHORIZATION","POLICY_CHANGE"]:["POLICY_CHANGE","OPCF_FORM"];
+        const signers=(incoming??[]).map(s=>{
+          const live=this.evidenceReference(item,s.documentId,s.logicalDocumentId,allowed);
+          if(s.verified!==true||!expected.some(person=>matchPeople([person],[s.name]))||!live?.logicalDocumentId||!Number.isInteger(s.signaturePage)||!Number.isInteger(live.startPage)||!Number.isInteger(live.endPage)||s.signaturePage<live.startPage||s.signaturePage>live.endPage)throw signatureError("Signatures need manual confirmation, correct name, active document section and valid page.",409);
+          return {name:s.name.trim(),document_id:live.documentId,logical_document_id:live.logicalDocumentId,document_type:live.type,source_sha256:live.hash,start_page:live.startPage,end_page:live.endPage,signature_page:s.signaturePage,verified_at:now(),verified_by:actor};
+        });
+        if(signers.length&&!matchPeople(signers.map(s=>normPerson(s.name)),expected))throw signatureError("Signer list does not match policyholders.",409);
+        next.transaction_authorization={
+          verified:true,authorization_type:types.cancel?"CANCELLATION_REQUEST":types.name?"NAME_CHANGE_REQUEST":"SIGNED_CHANGE_FORM",
+          document_id:ref.documentId,logical_document_id:ref.logicalDocumentId,document_type:ref.type,source_sha256:ref.hash,verified_at:now(),verified_by:actor,start_page:ref.startPage,end_page:ref.endPage,...(signers.length?{signers}:{})
+        };
+      } else {
+        delete next.transaction_authorization;
+        if (next.status === "keyed") next.status = "incomplete";
+      }
+      this.upsertCase({case:next}, "UPDATE_CASE", {trustedSignature:true});
+      audit(this.db, requested.verified ? "TRANSACTION_AUTH_VERIFIED" : "TRANSACTION_AUTH_REVOKED", {
+        caseId, documentId: requested.documentId ?? item.transaction_authorization?.document_id ?? null,
+        details: { actor, authorizationType: next.transaction_authorization?.authorization_type ?? null } });
+      this.db.exec("COMMIT");
+      return this.getCase(caseId);
+    } catch (e) { this.db.exec("ROLLBACK"); throw e; }
+  }
   // Must be called inside the caller's transaction, AFTER modifying a document.
   // Prevents direct API calls, section edits and file replacement from leaving a
   // completed case with a signature that no longer has valid source evidence.
   revokeInvalidSignature(caseId, reason) {
-    const item = this.getCase(caseId);
-    if (!item?.signed || this.signedEvidenceStillValid(item)) return false;
+    let item = this.getCase(caseId);
+    let revokedAuthorization = false;
+    if (item?.transaction_authorization && !this.transactionAuthorizationStillValid(item)) {
+      const modified = { ...item };
+      delete modified.transaction_authorization;
+      if (modified.status === "keyed") modified.status = "incomplete";
+      this.upsertCase({ case: modified }, "UPDATE_CASE", { trustedSignature: true });
+      audit(this.db, "TRANSACTION_AUTH_WITHDRAWN", { caseId,
+        documentId: item.transaction_authorization.document_id,
+        details: {reason, logicalDocumentId: item.transaction_authorization.logical_document_id ?? null} });
+      revokedAuthorization = true;
+      item = this.getCase(caseId); // do not re-save a withdrawn authorization
+    }
+    if(item?.named_insured_comparison&&!this.namedInsuredComparisonStillValid(item)){const next={...item};delete next.named_insured_comparison;this.upsertCase({case:next},"UPDATE_CASE",{trustedSignature:true});audit(this.db,"INSURED_NAMES_EVIDENCE_WITHDRAWN",{caseId,details:{reason}});item=this.getCase(caseId)}
+    if(item?.intake_support_evidence?.length){
+      const live=item.intake_support_evidence.filter(proof=>this.intakeProofStillValid(item,proof));
+      if(live.length!==item.intake_support_evidence.length){
+        const next={...item,intake_support_evidence:live};
+        this.upsertCase({case:next},"UPDATE_CASE",{trustedSignature:true});
+        audit(this.db,"INTAKE_PROOF_WITHDRAWN",{caseId,details:{reason,removed:item.intake_support_evidence.length-live.length}});
+        item=this.getCase(caseId);
+      }
+    }
+    if (!item?.signed || this.signedEvidenceStillValid(item)) return revokedAuthorization;
     const cleared = clearSignature(item);
     this.upsertCase({ case: cleared }, "UPDATE_CASE", { trustedSignature: true });
     audit(this.db, "SIGNED_EVIDENCE_WITHDRAWN", { caseId, documentId: item.signed_document_id ?? null,
@@ -166,7 +720,7 @@ export class LocalRepositories {
     try {
       const existing = this.getCase(caseId);
       if (!existing) throw signatureError("Case not found.", 404);
-      if (submitted?.case_id !== caseId || !["new_auto", "new_home"].includes(existing.case_type) || submitted.case_type !== existing.case_type) {
+      if (submitted?.case_id !== caseId || !isSignedNewBusiness(existing) || submitted.case_type !== existing.case_type) {
         throw signatureError("Signature transition is not valid for this case.", 400);
       }
       // A stale browser request must never move completion status or rewrite case identity.
@@ -189,6 +743,7 @@ export class LocalRepositories {
         details = { ...details, documentId: ref.documentId, logicalDocumentId: ref.logicalDocumentId ?? null, verifiedAt: next.signed_verified_at };
       } else {
         next = clearSignature(next);
+        delete next.named_insured_comparison;
         details = { ...details, documentId: existing.signed_document_id ?? null, logicalDocumentId: existing.signed_logical_document_id ?? null,
           statusChanged: existing.status === "keyed" ? "keyed->incomplete" : null };
       }
@@ -201,22 +756,29 @@ export class LocalRepositories {
       throw error;
     }
   }
-  saveDocument(caseId, record, bytes, originalFilename, action = "UPLOAD_DOCUMENT", replacedDocumentId = null) {
+  saveDocument(caseId, record, bytes, originalFilename, action = "UPLOAD_DOCUMENT", replacedDocumentId = null, options = {}) {
     record = { ...record, sourceHash: createHash("sha256").update(bytes).digest("hex") };
     caseId = safeId(caseId); const id = safeId(record.id, "document id"); const extension = extname(originalFilename).toLowerCase().replace(/[^.a-z0-9]/g, "").slice(0, 12);
-    const folder = resolve(this.paths.documents, caseId); if (!inside(this.paths.documents, folder)) throw new Error("Unsafe document directory"); mkdirSync(folder, { recursive: true });
-    // Never overwrite an existing file: the stored name embeds the document id, so a
-    // repeated upload of the same id would clobber the original bytes; the INSERT below
-    // would then fail on the duplicate id and the rollback would delete the original
-    // evidence file. Give this upload a unique name instead; the rollback below then only
-    // ever removes the file this call created.
-    let storedFilename = `${id}-${cleanName(record.documentType).toLowerCase()}${extension}`; let absolute = resolve(folder, storedFilename); let suffix = 2;
-    while (existsSync(absolute)) { storedFilename = `${id}-${cleanName(record.documentType).toLowerCase()} (${suffix})${extension}`; absolute = resolve(folder, storedFilename); suffix += 1; }
-    if (!inside(folder, absolute)) throw new Error("Unsafe document path");
-    const temporary = resolve(this.paths.temp, `${randomUUID()}.upload`); writeFileSync(temporary, bytes); renameSync(temporary, absolute);
-    const relativePath = relative(this.paths.base, absolute).replaceAll("\\", "/"); const stamp = now();
-    this.db.exec("BEGIN IMMEDIATE");
+    const preserveOnError = options.preserveOnError === true;
+    let absolute, transactionStarted = false, commitAttempted = false;
+    const state = () => {
+      try { return !this.db.isOpen ? "UNAVAILABLE" : this.db.isTransaction === false ? "IDLE" :
+        this.db.isTransaction === true ? "ACTIVE" : "UNKNOWN"; } catch { return "UNKNOWN"; }
+    };
     try {
+      const folder = resolve(this.paths.documents, caseId); if (!inside(this.paths.documents, folder)) throw new Error("Unsafe document directory"); mkdirSync(folder, { recursive: true });
+      // Never overwrite an existing file: the stored name embeds the document id, so a
+      // repeated upload of the same id would clobber the original bytes; the INSERT below
+      // would then fail on the duplicate id and the rollback would delete the original
+      // evidence file. Give this upload a unique name instead; the rollback below then only
+      // ever removes the file this call created.
+      let storedFilename = `${id}-${cleanName(record.documentType).toLowerCase()}${extension}`; absolute = resolve(folder, storedFilename); let suffix = 2;
+      while (existsSync(absolute)) { storedFilename = `${id}-${cleanName(record.documentType).toLowerCase()} (${suffix})${extension}`; absolute = resolve(folder, storedFilename); suffix += 1; }
+      if (!inside(folder, absolute)) throw new Error("Unsafe document path");
+      const temporary = resolve(this.paths.temp, `${randomUUID()}.upload`); writeFileSync(temporary, bytes); renameSync(temporary, absolute);
+      const relativePath = relative(this.paths.base, absolute).replaceAll("\\", "/"); const stamp = now();
+      this.db.exec("BEGIN IMMEDIATE");
+      transactionStarted = true;
       this.db.prepare(`INSERT INTO documents(id,case_id,original_filename,stored_filename,relative_path,mime_type,size,document_type,parse_status,validation_status,record_json,uploaded_at,updated_at,replaced_by)
       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)`).run(id, caseId, originalFilename, storedFilename, relativePath, record.mimeType || "application/octet-stream", bytes.length, record.documentType, record.state, record.validation?.validationStatus || "NOT_EVALUATED", json(record), stamp, stamp);
       if (replacedDocumentId) {
@@ -225,13 +787,31 @@ export class LocalRepositories {
       }
       this.syncLogicalDocuments(caseId, id, record, "AUTOMATIC");
       audit(this.db, action, { caseId, documentId: id, details: replacedDocumentId ? { replacedDocumentId } : {} });
+      commitAttempted = true;
       this.db.exec("COMMIT");
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      try { rmSync(absolute, { force: true }); } catch {}
+      return { ...record, originalFileName: originalFilename, currentFileName: storedFilename, logicalDocuments: this.logicalDocuments(id) };
+    } catch (original) {
+      let rollback = "NOT_EXECUTED", rollbackError;
+      if (transactionStarted && state() === "ACTIVE") {
+        try { this.db.exec("ROLLBACK"); rollback = state() === "IDLE" ? "SUCCESS" : "FAILED"; }
+        catch (error) { rollback = "FAILED"; rollbackError = error; }
+      }
+      let cleanup = "NOT_EXECUTED";
+      // Never delete on an uncertain COMMIT. Import callers retain all evidence.
+      if (!preserveOnError && !commitAttempted && rollback === "SUCCESS" && state() === "IDLE") {
+        try { rmSync(absolute, { force: true }); cleanup = "SUCCESS"; }
+        catch { cleanup = "FAILED"; }
+      }
+      const error = Object.assign(new Error("Document save failed; inspect the recovery diagnostic.", { cause: original }),
+        { status: original.status || 500, code: "DOCUMENT_SAVE_FAILED" });
+      Object.defineProperty(error, "documentFailure", { value: {
+        code: "DOCUMENT_SAVE_FAILED", phase: commitAttempted ? "DOCUMENT_COMMIT" : "DOCUMENT_WRITE",
+        preserve_on_error: preserveOnError, rollback, connection: state(), cleanup, diagnostic_persisted: false,
+        commit_outcome: commitAttempted ? "UNKNOWN" : "NOT_ATTEMPTED"
+      } });
+      if (rollbackError) Object.defineProperty(error, "rollbackError", { value: rollbackError });
       throw error;
     }
-    return { ...record, originalFileName: originalFilename, currentFileName: storedFilename, logicalDocuments: this.logicalDocuments(id) };
   }
   updateDocument(id, record) {
     const existing = this.getDocument(id); if (!existing) return null;
@@ -283,10 +863,16 @@ export class LocalRepositories {
   exportBackup() {
     const stamp = now().replace(/[:.]/g, "-"); const staging = resolve(this.paths.temp, `backup-${stamp}`); mkdirSync(staging, { recursive: true }); const snapshot = join(staging, "brokerdesk.db");
     this.db.exec(`VACUUM INTO '${snapshot.replaceAll("'", "''")}'`); const documentTarget = join(staging, "documents"); if (existsSync(this.paths.documents)) copyFileTree(this.paths.documents, documentTarget);
+    if (existsSync(this.paths.packages)) copyFileTree(this.paths.packages, join(staging, "packages"));
     const stats = this.stats(); writeFileSync(join(staging, "manifest.json"), json({ backupTimestamp: now(), brokerDeskVersion: "0.1.0-local", databaseFilename: "brokerdesk.db", documentCount: stats.documentCount, caseCount: stats.caseCount }), "utf8");
     const destination = join(this.paths.backups, `brokerdesk-backup-${stamp}.zip`); writeZip(staging, destination); rmSync(staging, { recursive: true, force: true }); audit(this.db, "EXPORT_BACKUP", { details: { filename: basename(destination) } }); return { path: destination, filename: basename(destination) };
   }
-  cleanTemp() { let count = 0; for (const name of existsSync(this.paths.temp) ? readdirSync(this.paths.temp) : []) { const target = resolve(this.paths.temp, name); if (!inside(this.paths.temp, target)) continue; rmSync(target, { recursive: true, force: true }); count += 1; } return { removed: count }; }
+  cleanTemp() {
+    // Temp may hold unfinished-import originals or files still in use. There is
+    // no reliable disposable-cache ownership/lifecycle registry yet.
+    throw Object.assign(new Error("Temporary cleanup is paused to preserve unfinished imports. No files were removed."),
+      {status:409,code:"TEMP_CLEANUP_PAUSED"});
+  }
 }
 
 function copyFileTree(source, destination) { mkdirSync(destination, { recursive: true }); for (const entry of readdirSync(source, { withFileTypes: true })) { const from = join(source, entry.name); const to = join(destination, entry.name); if (entry.isDirectory()) copyFileTree(from, to); else copyFileSync(from, to); } }
