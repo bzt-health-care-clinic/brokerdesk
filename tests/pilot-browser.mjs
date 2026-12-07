@@ -14,6 +14,7 @@ import { LocalRepositories } from "../local-server/repositories.mjs";
 import { SubmissionPilotService } from "../local-server/submission-service.mjs";
 import { BrokerReviewService } from "../local-server/broker-review-integration.mjs";
 import { readBdzip } from "../local-server/bdzip.mjs";
+import { playwrightRuntime } from "./helpers/playwright-runtime.mjs";
 
 const front="http://127.0.0.1:5193",api="http://127.0.0.1:47843";
 const temp=mkdtempSync(join(tmpdir(),"bd-pilot-ui-"));
@@ -79,8 +80,8 @@ try {
   repo.saveIntakeWarningFacts(home.case_id,{quote_issued_date:"2023-08-10",quote_bound:false});
   const bundle=pilot.exportCase(home.case_id,{id:"PILOT-BROKER-1",name:"Pilot Broker One"});
 
-  const { chromium }=await import("playwright");
-  browser=await chromium.launch({headless:true});
+  const { chromium }=await playwrightRuntime();
+  browser=await chromium.launch({headless:true,...(process.env.BROKERDESK_BROWSER_CHANNEL?{channel:process.env.BROKERDESK_BROWSER_CHANNEL}:{})});
   const context=await browser.newContext();
   const page=await context.newPage();
   page.setDefaultTimeout(20000);
@@ -123,7 +124,10 @@ try {
     assert.equal(result.imported,true,"UI import must create the submitted Case");
     assert.equal(result.system,"new-business","Manifest must route into New Business inbox");
     await page.getByText(/Imported .* Routed into new-business/).waitFor({timeout:20000});
-    await page.getByText(/Warnings \(1\)/).first().waitFor({timeout:20000});
+    assert.equal(bundle.manifest.preflight.warnings.length,0,"Legacy unbound NB quote date must not be promoted into a verified age warning.");
+    assert.equal(bundle.manifest.preflight.keyin_dates.findings.find(row=>row.kind==="quote").status,"UNVERIFIED");
+    assert.equal(await page.locator(`[aria-label="Intake warnings for ${bundle.manifest.package_id}"]`).count(),0);
+    assert.equal(pilot.listInbox("new-business")[0].status,"pending");
   } catch(error) {
     console.error("PILOT_BROWSER_IMPORT_DEBUG: "+String(error));
     console.error("PILOT_BROWSER_UI_TEXT: "+(await page.locator("body").innerText().catch(()=>"unavailable")).slice(0,3500));
@@ -181,6 +185,9 @@ try {
     signers:[{name:"SYNTHETIC POLICY PERSON",documentId:"UIV04REQ",
       logicalDocumentId:"UIV04REQSEC",signaturePage:1,verified:true}]
   });
+  // Quote-age warnings still apply to the existing policy-change facts path.
+  // Test their actual Inbox presentation here, not on an unverified NB date.
+  repo.saveIntakeWarningFacts(policy.case_id,{quote_issued_date:"2023-08-10",quote_bound:false});
   const confirmation=new BrokerReviewService(db,repo);
   let reviewState=confirmation.create(policy.case_id,{actor:"PILOT-BROKER-1"});
   const originalRemarks=policy.policy_change.notes;
@@ -221,6 +228,10 @@ try {
   const v04Imported=await v04Resp.json();
   assert.equal(v04Imported.imported,true);
   assert.equal(v04Imported.system,"policy-change");
+  const task=pilot.listInbox("policy-change").find(row=>row.package_id===v04Imported.package_id);
+  assert(task.warnings.some(w=>w.code==="INTAKE_QUOTE_AGE"),"Applicable quote age warning must survive real import.");
+  const warningPanel=page.locator(`[aria-label="Intake warnings for ${v04Imported.package_id}"]`);
+  await warningPanel.getByText(/Unbound quote .* days old/).waitFor({timeout:20000});
   assert.equal(repo.getCase(v04Imported.case_id).policy_change.notes,correctedRemarks);
   const confirmedReview=await fetch(api+"/cases/"+v04Imported.case_id+"/reviewed-keyin");
   assert.equal(confirmedReview.status,200,"Imported v0.4 must return the confirmed worksheet.");
@@ -229,8 +240,10 @@ try {
   await page.getByRole("button",{name:"Take Case"}).click();
   await page.getByRole("button",{name:"Open Case"}).waitFor({timeout:30000});
   await page.getByRole("button",{name:"Open Case"}).click();
-  await page.getByRole("heading",{name:"Ready-to-use Key-in Data"}).waitFor({timeout:60000});
+  await page.getByRole("heading",{name:"Broker-reviewed Key-in snapshot (history)"}).waitFor({timeout:60000});
   await page.getByText(/Broker confirmed corrected Remarks/).first().waitFor({timeout:15000});
+  assert.equal(await page.getByRole("heading",{name:"Ready-to-use Key-in Data"}).count(),0,"Imported history must not imply local readiness.");
+  await page.getByText(/Current local preflight is separate/).waitFor();
   await page.getByRole("button",{name:"Copy all",exact:true}).waitFor();
   assert.equal(await page.getByText("Auditor · Broker-confirmed Key-in").count(),1);
   assert(await page.getByText("Copy section",{exact:true}).count()>=1);
@@ -320,7 +333,7 @@ try {
     api+"/cases/"+v04Imported.case_id+"/reviewed-keyin",{timeout:30000});
   await page.reload({waitUntil:"domcontentloaded"});
   await mockedResponse;
-  await page.getByRole("heading",{name:"Ready-to-use Key-in Data"}).waitFor({timeout:30000});
+  await page.getByRole("heading",{name:"Broker-reviewed Key-in snapshot (history)"}).waitFor({timeout:30000});
   const syntheticVehicles=page.locator('section[aria-label="Vehicles / Assigned Drivers / Coverage"]');
   await syntheticVehicles.waitFor();
   const carCards=syntheticVehicles.locator("article.auditor-worksheet-entity");
