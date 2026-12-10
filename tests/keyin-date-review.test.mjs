@@ -73,11 +73,12 @@ test("unassigned MVR with an extracted licence cannot verify another driver; pri
   f.confirm("mvr","2026-11-02","D-2");
   assert.equal(f.review().findings.find(r=>r.id==="mvr:D-2").status,"PASS");
 });
-test("missing, invalid and reversed dates are never a pass; signed verification timestamp is not signature date",t=>{
+test("missing or invalid dates never pass; reversed signature and quote conflict; inspection time is not signature date",t=>{
   const f=fixture(t);assert.equal(f.review().status,"UNVERIFIED");assert.equal(f.repo.getCase(f.id).signed,true);assert(f.repo.getCase(f.id).signed_verified_at);
   const sameInspectionDay=f.repo.getCase(f.id);sameInspectionDay.policy.effective_date=businessDate(sameInspectionDay.signed_verified_at,"signature");f.repo.upsertCase({case:sameInspectionDay});assert.equal(f.review().findings[0].status,"UNVERIFIED","same-day inspection time is never a completed-signature date");sameInspectionDay.policy.effective_date=effective;f.repo.upsertCase({case:sameInspectionDay});
   for(const value of ["","2026-02-30","2026-12-01T10:00:00","draft","planned 2026-11-30"]){assert.equal(businessDate(value,"signature"),undefined);assert.throws(()=>f.confirm("signature",value));}
-  for(const kind of ["signature","quote","mvr"]){const row=compareKeyInDate(kind,"2026-12-02",effective);assert.equal(row.status,"CONFLICT");assert.equal(row.days,-1);}
+  for(const kind of ["signature","quote"]){const row=compareKeyInDate(kind,"2026-12-02",effective);assert.equal(row.status,"CONFLICT");assert.equal(row.days,-1);}
+  assert.deepEqual(compareKeyInDate("mvr","2026-12-02",effective),{status:"PASS",days:-1});
   f.confirm("signature","2026-12-02");f.confirm("quote","2026-11-30");const row=f.review().findings[0];assert.equal(row.status,"CONFLICT");assert.match(row.message,/-1 calendar days.*later than/);
 });
 test("offset-qualified signing times use Toronto's day across midnight and DST",()=>{
@@ -91,7 +92,7 @@ test("each policy uses its own effective day, and each applicable Auto driver ha
   const auto=fixture(t,"AUTO"),home=fixture(t,"TENANT");auto.confirm("signature","2026-11-30");auto.confirm("quote","2026-11-30");auto.confirm("mvr","2026-11-01","D-1");auto.confirm("mvr","2026-11-02","D-2");
   const rows=auto.review().findings.filter(r=>r.kind==="mvr");assert.deepEqual(rows.map(r=>[r.id,r.days,r.status]),[["mvr:D-1",30,"STOP"],["mvr:D-2",29,"PASS"]]);
   let h=home.repo.getCase(home.id);h.policy.effective_date="2026-12-02";home.repo.upsertCase({case:h});home.confirm("signature","2026-12-01");home.confirm("quote","2026-12-01");home.reopen();assert.equal(home.review().findings[0].days,1);assert(!home.review().findings.some(r=>r.kind==="mvr"));
-  auto.confirm("mvr","2026-12-02","D-1");const later=auto.review().findings.find(r=>r.id==="mvr:D-1");assert.equal(later.status,"CONFLICT");assert.equal(later.days,-1);assert.match(later.message,/Driver 1.*2026-12-02.*2026-12-01.*-1 calendar days/);
+  auto.confirm("mvr","2026-12-02","D-1");const later=auto.review().findings.find(r=>r.id==="mvr:D-1");assert.equal(later.status,"PASS");assert.doesNotMatch(later.message,/resolve the conflict/);assert.equal(later.days,-1);assert.match(later.message,/Driver 1.*2026-12-02.*2026-12-01.*-1 calendar days/);
   assert.throws(()=>home.confirm("mvr","2026-11-01","D-1"),/does not apply/);
 });
 test("signature/quote source disagreement, invalid evidence and unresolved effective-date conflict stay unverified",t=>{
@@ -274,6 +275,12 @@ test("real Auto HTTP required-signer evidence requires a same-day override and b
   assert.equal(f.review().can_continue,true);
   const auditRow=f.f.db.prepare("SELECT details_json FROM audit_events WHERE case_id=? AND action='KEYIN_SAME_DAY_OVERRIDE'").get(f.id);
   assert.deepEqual(JSON.parse(auditRow.details_json),{reason:override.reason,date:effective,effectiveDate:effective});
+  for(const gap of [29,0,-1,-31]){
+    const confirmed=await post("/keyin-date-evidence",f.request("mvr",before(effective,gap),"D-2"));assert.equal(confirmed.status,200);await confirmed.arrayBuffer();
+    const review=await(await fetch(base+"/cases/"+f.id+"/keyin-date-review")).json();assert.equal(review.findings.find(row=>row.id==="mvr:D-2").status,"PASS");assert.equal(review.can_continue,true);
+    for(const status of ["ready_to_key_in","keyed"]){const response=await post("",{case:{...f.repo.getCase(f.id),status}},"PUT");assert.equal(response.status,200,await response.text());}
+    const reset=await post("",{case:{...f.repo.getCase(f.id),status:"in_review"}},"PUT");assert.equal(reset.status,200);await reset.arrayBuffer();
+  }
   for(const gap of [30,31]){
     assert.equal((await post("/keyin-date-evidence",f.request("mvr",before(effective,gap),"D-2"))).status,200);
     assert.equal(f.review().status,"STOP");
@@ -390,4 +397,25 @@ for(const type of ["AUTO","HAB","CONDO","TENANT"])test(type+" canonical Intact f
  assert.equal(review.findings[0].status,"STOP");assert(!review.can_continue);
  assert(keyInCompletionBlockers(item,records).some(s=>s.includes("INTACT SAME-DAY")));
  for(const status of ["ready_to_key_in","keyed"])assert.throws(()=>f.repo.upsertCase({case:{...item,status}}),/INTACT SAME-DAY/);
+});
+
+// Grace: MVR age is historical pull-to-Auto-effective age, not a reversed-date rule.
+test("MVR on or after effective day passes age while reversed quote and signature remain conflicts",()=>{
+  for(const gap of [0,-1,-31])assert.deepEqual(compareKeyInDate("mvr",before(effective,gap),effective),{status:"PASS",days:gap});
+  for(const kind of ["signature","quote"])assert.equal(compareKeyInDate(kind,"2026-12-02",effective).status,"CONFLICT");
+  for(const value of ["","invalid","2026-02-30"])assert.equal(compareKeyInDate("mvr",value,effective).status,"UNVERIFIED");
+});
+
+test("current Auto MVR age passes on-after, holds 30-31, and persists through actual Ready-Keyed transitions",t=>{
+  const f=fixture(t,"AUTO");supportAuto(f);f.confirm("signature","2026-11-29");f.confirm("quote","2026-11-30");f.confirm("mvr","2026-12-02","D-1");
+  for(const gap of [29,0,-1,-31,30,31]){
+    f.repo.upsertCase({case:{...f.repo.getCase(f.id),status:"in_review"}});f.confirm("mvr",before(effective,gap),"D-2");f.reopen();
+    const row=f.review().findings.find(r=>r.id==="mvr:D-2"),expected=gap>=30?"STOP":"PASS";assert.equal(row.status,expected);assert.equal(row.days,gap);assert.equal(row.effective_date,effective);assert.equal(row.actual_date,before(effective,gap));
+    if(gap<0)assert.doesNotMatch(row.message,/resolve the conflict|DATE CONFLICT/);
+    for(const status of ["ready_to_key_in","keyed"]){if(gap>=30)assert.throws(()=>f.repo.upsertCase({case:{...f.repo.getCase(f.id),status}}),/MVR AGE \/ STOP/);else assert.equal(f.repo.upsertCase({case:{...f.repo.getCase(f.id),status}}).status,status);}
+    f.reopen();assert.equal(f.review().findings.find(r=>r.id==="mvr:D-2").status,expected);
+  }
+  f.repo.upsertCase({case:{...f.repo.getCase(f.id),status:"in_review"}});f.confirm("mvr","2026-12-02","D-2");
+  const item=f.repo.getCase(f.id);item.field_sources=[{field:"pulledDate",subjectId:"D-2",status:"conflict",values:[],resolved_value:null}];f.repo.upsertCase({case:item});
+  assert.equal(f.review().findings.find(r=>r.id==="mvr:D-2").status,"CONFLICT");for(const status of ["ready_to_key_in","keyed"])assert.throws(()=>f.repo.upsertCase({case:{...f.repo.getCase(f.id),status}}),/DATE CONFLICT/);
 });

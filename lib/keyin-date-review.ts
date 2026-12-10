@@ -112,7 +112,9 @@ export function compareKeyInDate(kind:KeyInDateKind,actual:string,effective:stri
   const a=businessDate(actual,kind),e=calendarDate(effective);
   if(!a||!e)return {status:"UNVERIFIED"};
   const days=dayNumber(e)-dayNumber(a);
-  return {status:days<0?"CONFLICT":kind==="mvr"&&days>=30?"STOP":kind==="signature"&&days===0?"REVIEW":
+  // Only historical MVR pull age is held; verified on/after-effective pulls pass this age rule.
+  if(kind==="mvr")return {status:days>=30?"STOP":"PASS",days};
+  return {status:days<0?"CONFLICT":kind==="signature"&&days===0?"REVIEW":
     days>=30?"REVIEW":"PASS",days};
 }
 export function sameDaySignatureContext(item:InsuranceCase) {
@@ -221,6 +223,7 @@ export function reviewKeyInDates(item:InsuranceCase,records:UploadedDocumentReco
     const reason=intactStop?" Intact new business cannot have application signing completed on its effective day. This cannot be overridden, including urgent cases; submission or binding time is a separate check.":status==="STOP"?" A new MVR is required for this driver. This warning cannot be overridden.":
       sameDay?(acknowledged?" Override recorded: "+override!.reason:" Record an explicit override to continue.") :
       rosterConflict?" Required-signer lists disagree; verify the complete list in the current application.":
+      kind==="mvr"&&status==="PASS"&&days!==undefined&&days<=0?" The verified MVR pulled date is on or after this Auto policy's effective day; the historical age hold does not apply.":
       days!==undefined&&days<0?" Source date is later than this policy's effective date; resolve the conflict.":
       status==="REVIEW"?" Review the original; this age finding is a warning, not a hard stop.":
       status==="UNVERIFIED"||status==="CONFLICT"?" Verify the actual completed/issued/pulled date and this policy's source; no pass is inferred.":"";
