@@ -1,7 +1,8 @@
 "use client";
 
+import { ImportLockRecovery } from "@/components/import-lock-recovery";
 import { useCallback, useEffect, useState } from "react";
-import { pilotImport, pilotInbox, pilotTaskAction, pilotInterruptedImports, pilotRetryInterruptedImport, pilotPreviewInterruptedDiscard, pilotDiscardInterruptedImport, type InterruptedDiscardPreview, type InboxCase, type InterruptedImport } from "@/lib/pilot-client";
+import { pilotImport, pilotRecoverImportLock, type ImportLockRecoveryPreview, pilotInbox, pilotTaskAction, pilotInterruptedImports, pilotRetryInterruptedImport, pilotPreviewInterruptedDiscard, pilotDiscardInterruptedImport, type InterruptedDiscardPreview, type InboxCase, type InterruptedImport } from "@/lib/pilot-client";
 
 const recoveryReasons: Record<InterruptedImport["reason"], string> = {
   EMPTY_PENDING: "No tracked Case, documents or archive found.",
@@ -102,6 +103,13 @@ export default function PilotInbox() {
       setBusy(false);
     }
   }
+  async function recoverImportLock(preview:ImportLockRecoveryPreview) {
+    if(busy)return;
+    setBusy(true);setMessage("");
+    try {await pilotRecoverImportLock(preview);setMessage("Exited-holder lock recovered and audited. Pending files and history were preserved. Review the refreshed import before selecting Retry.");}
+    catch(error){setMessage(error instanceof Error?error.message:"Lock recovery was not confirmed. Refresh Inbox.");}
+    finally{await refresh().catch(()=>setMessage(current=>current+" Inbox refresh failed."));setBusy(false);}
+  }
   async function discardImport(preview:InterruptedDiscardPreview) {
     if(busy)return;
     setBusy(true);setMessage("");
@@ -150,6 +158,7 @@ export default function PilotInbox() {
         </div>
         <div style={{minWidth:0}}>
           <p><strong>{item.handling==="RETRY_CANDIDATE"?"Retry candidate":"Manual inspection required"}</strong></p>
+          {item.reason==="LOCK_PRESENT"&&item.package_id&&<ImportLockRecovery packageId={item.package_id} busy={busy} onRecover={recoverImportLock}/>}
           {item.handling==="RETRY_CANDIDATE"&&item.package_id&&<>
             <ImportRetry packageId={item.package_id} busy={busy} onRetry={retryImport}/>
             <ImportDiscard packageId={item.package_id} busy={busy} onDiscard={discardImport}/>

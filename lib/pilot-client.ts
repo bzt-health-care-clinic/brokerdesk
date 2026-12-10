@@ -146,3 +146,14 @@ export async function pilotNewAppsDownload(id:string,snapshot:string,documentIds
  const filename=response.headers.get("Content-Disposition")?.match(/filename="([^"]+)"/)?.[1]??"NewApps-originals.zip";
  const url=URL.createObjectURL(await response.blob());try{const a=document.createElement("a");a.href=url;a.download=filename;document.body.appendChild(a);a.click();a.remove();}finally{setTimeout(()=>URL.revokeObjectURL(url),2000);}return filename;
 }
+
+export interface ImportLockRecoveryPreview {
+  package_id: string; owner_state: "LIVE"|"TERMINATED"|"UNKNOWN"; reason: string;
+  confirmation_version: string|null; execution_authorized: false;
+}
+export async function pilotInspectImportLock(id:string):Promise<ImportLockRecoveryPreview>{
+  return (await checked(await fetch(API+"/inbox/interrupted-imports/"+encodeURIComponent(id)+"/lock-recovery",{cache:"no-store"}))).json();
+}
+export async function pilotRecoverImportLock(preview:ImportLockRecoveryPreview):Promise<{recovered:boolean;package_id:string}>{
+  return (await checked(await fetch(API+"/inbox/interrupted-imports/"+encodeURIComponent(preview.package_id)+"/lock-recovery",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({confirmed:true,expected_confirmation_version:preview.confirmation_version})}))).json();
+}

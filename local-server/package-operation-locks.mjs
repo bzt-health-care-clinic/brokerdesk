@@ -1,3 +1,4 @@
+import { captureCurrentLockOwner } from "./lock-owner-process.mjs";
 import { randomUUID } from "node:crypto";
 
 function state(db) {
@@ -6,7 +7,8 @@ function state(db) {
 }
 // Short transactions only. Ownership persists after commit/connection close/crash.
 // Supported: cooperating processes, one machine, one local SQLite database.
-// No takeover, expiry, startup cleanup or protection against external DB writers.
+// No automatic takeover/expiry/startup cleanup or protection against external DB writers.
+// Separate explicit recovery requires instance proof and an atomic audit.
 function transact(db, action, write, originalError) {
   let begun = false, commitAttempted = false;
   try {
@@ -33,12 +35,14 @@ function transact(db, action, write, originalError) {
   }
 }
 export function acquirePackageOperationLock(db, packageId, operation) {
+  const identity = captureCurrentLockOwner(db);
   return transact(db, "ACQUIRE", () => {
     if (typeof packageId !== "string" || !/^[A-Za-z0-9_-]{1,100}$/.test(packageId) || !["IMPORT","RETRY","DISCARD"].includes(operation))
       throw new Error("LOCK_INVALID_ARGUMENT");
     const ownerToken = randomUUID();
     db.prepare("INSERT INTO package_operation_locks(package_id,owner_token,operation,acquired_at) VALUES(?,?,?,?)")
       .run(packageId, ownerToken, operation, new Date().toISOString());
+    if (identity) db.prepare("INSERT INTO package_operation_lock_owners(owner_token,identity_json) VALUES(?,?)").run(ownerToken, JSON.stringify(identity));
     return { package_id: packageId, owner_token: ownerToken, operation };
   });
 }
@@ -47,6 +51,7 @@ export function releasePackageOperationLock(db, packageId, ownerToken, originalE
   return transact(db, "RELEASE", () => {
     const result = db.prepare("DELETE FROM package_operation_locks WHERE package_id=? AND owner_token=?").run(packageId, ownerToken);
     if (result.changes !== 1) throw new Error("LOCK_OWNER_MISMATCH");
+    db.prepare("DELETE FROM package_operation_lock_owners WHERE owner_token=?").run(ownerToken);
     return { released: true };
   }, originalError);
 }

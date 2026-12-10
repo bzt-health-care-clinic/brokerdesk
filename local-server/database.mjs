@@ -101,6 +101,11 @@ export function openDatabase(path) {
       operation TEXT NOT NULL CHECK(operation IN ('IMPORT','RETRY','DISCARD')),
       acquired_at TEXT NOT NULL
     );
+    -- Server-captured local process metadata only; legacy locks have no identity.
+    CREATE TABLE IF NOT EXISTS package_operation_lock_owners (
+      owner_token TEXT PRIMARY KEY NOT NULL,
+      identity_json TEXT NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS inbox_tasks (
       package_id TEXT PRIMARY KEY REFERENCES imported_packages(package_id) ON DELETE CASCADE,
       status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','in_progress','completed')),
