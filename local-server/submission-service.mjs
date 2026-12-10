@@ -374,7 +374,7 @@ export class SubmissionPilotService {
           (recovery && recovery.manifest_sha256 !== manifestHash))
         throw bad("Package ID was reused with different contents.", 409);
       if (recovery?.import_status === "pending")
-        throw bad("Previous package import is incomplete; recovery review required.", 409);
+        throw Object.assign(bad("This package has an interrupted import. Open the matching row in Interrupted imports. If Retry import is available, choose the original BDZIP there; otherwise follow the manual-inspection guidance.", 409), {code:"IMPORT_PENDING_REVIEW_REQUIRED"});
       if (recovery && !completeImportMatches(recovery, existing,
           this.db.prepare("SELECT package_id FROM inbox_tasks WHERE package_id=?").get(manifest.package_id)?.package_id,
           this.db.prepare("SELECT id,case_json,deleted_at FROM cases WHERE id=?").get(recovery.reserved_case_id), manifest))
@@ -393,8 +393,13 @@ export class SubmissionPilotService {
       this.db.exec("COMMIT");
     } catch (error) {
       const rollback = rollbackImport(this.db);
-      throw reportImportFailure(error, { code: "RESERVATION_FAILED", rollback, persisted: false },
-        rollback.status === "FAILED" || rollback.connection !== "IDLE");
+      const manual = rollback.status === "FAILED" || rollback.connection !== "IDLE";
+      const failure = reportImportFailure(error, { code: "RESERVATION_FAILED", rollback, persisted: false }, manual);
+      // Preserve the diagnostic and refusal. Only a confirmed pending-package
+      // rollback gets the actionable UI explanation; uncertain state stays manual.
+      if (!manual && rollback.status === "SUCCESS" && error.code === "IMPORT_PENDING_REVIEW_REQUIRED")
+        failure.message = error.message;
+      throw failure;
     }
     }
     const context = { packageId: manifest.package_id, caseId, manifestHash,
