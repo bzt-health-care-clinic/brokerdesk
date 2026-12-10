@@ -1,0 +1,70 @@
+# Additive gate. Existing Step 5B pinned real RapidOCR gate remains unchanged.
+name: BrokerDesk local import-lock recovery
+on:
+  push:
+    branches: ['ci/brokerdesk-ocr-import-lock-*']
+  pull_request:
+    branches: [main, ci/brokerdesk-ocr-rc-20261207-ffce3ad3]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: import-lock-recovery-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  local-holder:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - name: Verify supported private Windows test storage and browser prerequisite
+        run: |
+          if (-not $env:LOCALAPPDATA) { throw 'Private local app data prerequisite missing' }
+          $taskTemp = Join-Path $env:LOCALAPPDATA ('Temp\BrokerDeskImportLockCI-' + $env:GITHUB_RUN_ID)
+          New-Item -ItemType Directory -Path $taskTemp -Force | Out-Null
+          "TEMP=$taskTemp" >> $env:GITHUB_ENV
+          "TMP=$taskTemp" >> $env:GITHUB_ENV
+          $chrome = @("$env:ProgramFiles\Google\Chrome\Application\chrome.exe", "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe") | Where-Object { Test-Path -LiteralPath $_ }
+          if (-not $chrome) { throw 'Installed supported Chrome prerequisite missing; do not silently install or substitute' }
+          & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command '$PSVersionTable.PSVersion.ToString()'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Install locked application dependencies
+        run: npm ci --include=dev --include=optional --no-audit --no-fund
+      - name: Prepare source-authored synthetic fixtures
+        run: node --experimental-transform-types scripts/prepare-test-fixtures.mjs
+      - name: Exact standalone 13-file composition, real Windows owner and recovery regressions
+        run: |
+          node --experimental-transform-types --disable-warning=ExperimentalWarning --test --test-concurrency=1 --test-timeout=90000 --test-reporter=tap tests/import-lock-recovery.test.mjs tests/package-operation-locks.test.mjs tests/retry-interrupted-import.test.mjs tests/inbox-retry.test.mjs tests/inbox-discard.test.mjs tests/inbox-recovery-readonly.test.mjs *> "$env:RUNNER_TEMP\import-lock-node.tap"
+          $testExit = $LASTEXITCODE
+          Get-Content "$env:RUNNER_TEMP\import-lock-node.tap" -Tail 20
+          if ($testExit -ne 0) { exit $testExit }
+          $tap = Get-Content "$env:RUNNER_TEMP\import-lock-node.tap" -Raw
+          foreach ($expected in @('# tests 63', '# pass 63', '# fail 0', '# skipped 0')) {
+            if ($tap -notmatch ('(?m)^' + [regex]::Escape($expected) + '\r?$')) { throw 'Review composition/count mismatch; no skip or reduced gate accepted' }
+          }
+      - name: Reuse reviewed pinned Playwright peer policy without changing lockfile
+        run: |
+          $browserVersion = node --input-type=module -e "import fs from 'node:fs'; const l=JSON.parse(fs.readFileSync('package-lock.json')); const p=l.packages['node_modules/next'].peerDependencies['@playwright/test']; const m=/^\^?(\d+\.\d+\.\d+)$/.exec(p); if(!m) throw Error('Review browser version range'); console.log(m[1]);"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm install --no-save --package-lock=false --ignore-scripts --no-audit --no-fund "playwright@$browserVersion"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git diff --exit-code -- package.json package-lock.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Actual normal launcher and synthetic Auditor Inbox, headless Chrome, zero retries
+        timeout-minutes: 8
+        run: |
+          node --experimental-transform-types --disable-warning=ExperimentalWarning tests/import-lock-recovery.browser.mjs *> "$env:RUNNER_TEMP\import-lock-browser.log"
+          $testExit = $LASTEXITCODE
+          Get-Content "$env:RUNNER_TEMP\import-lock-browser.log" -Tail 20
+          if ($testExit -ne 0) { exit $testExit }
+          $log = Get-Content "$env:RUNNER_TEMP\import-lock-browser.log" -Raw
+          if ($log -notmatch 'OWNER_UI_RESULT.*"passed":8' -or $log -notmatch 'OWNER_UI_OWNED_RESOURCES_CLOSED') { throw 'Missing full application or cleanup evidence' }
