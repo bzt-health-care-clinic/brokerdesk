@@ -104,3 +104,25 @@ jobs:
           }
           $log = Get-Content "$env:RUNNER_TEMP\import-lock-browser.log" -Raw
           if ($log -notmatch 'OWNER_UI_RESULT.*"passed":8' -or $log -notmatch 'OWNER_UI_OWNED_RESOURCES_CLOSED') { throw 'Missing full application or cleanup evidence' }
+      - name: Broker-Auditor provenance HTTP and database regressions (five tests)
+        timeout-minutes: 3
+        run: |
+          node --experimental-transform-types --disable-warning=ExperimentalWarning --test --test-concurrency=1 --test-timeout=90000 --test-reporter=tap tests/current-reviewed-v04-handoff.test.mjs tests/signing-manual-review.test.mjs *> "$env:RUNNER_TEMP\auditor-provenance-node.tap"
+          $testExit = $LASTEXITCODE
+          Get-Content "$env:RUNNER_TEMP\auditor-provenance-node.tap" -Tail 25
+          if ($testExit -ne 0) { exit $testExit }
+          $tap = Get-Content "$env:RUNNER_TEMP\auditor-provenance-node.tap" -Raw
+          foreach ($expected in @('# tests 5', '# pass 5', '# fail 0', '# skipped 0')) {
+            if ($tap -notmatch ('(?m)^' + [regex]::Escape($expected) + '\r?$')) { throw 'Focused provenance coverage/count mismatch; no skip accepted' }
+          }
+      - name: Actual history and authorization component checks (six checks, headless Chrome)
+        timeout-minutes: 2
+        run: |
+          $browserModule = Join-Path $PWD 'node_modules/playwright/index.mjs'
+          if (-not (Test-Path -LiteralPath $browserModule)) { throw 'Existing pinned Playwright prerequisite missing' }
+          node --experimental-transform-types --disable-warning=ExperimentalWarning tests/auditor-reviewed-history.browser.mjs $browserModule *> "$env:RUNNER_TEMP\auditor-provenance-browser.log"
+          $testExit = $LASTEXITCODE
+          Get-Content "$env:RUNNER_TEMP\auditor-provenance-browser.log" -Tail 15
+          if ($testExit -ne 0) { exit $testExit }
+          $log = Get-Content "$env:RUNNER_TEMP\auditor-provenance-browser.log" -Raw
+          if ($log -notmatch '"checks":6,"fail":0,"errors":\[\]') { throw 'Missing six passing real-component checks or page-error evidence' }
