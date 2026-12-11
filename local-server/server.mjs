@@ -153,7 +153,7 @@ export const server = http.createServer(async (request, response) => {
       repositories.saveIntakeWarningFacts(reviewWarningFacts[1],await readJson(request)));
     const authorizeChange = url.pathname.match(/^\/cases\/([A-Za-z0-9_-]+)\/change-authorization$/);
     if (authorizeChange && request.method === "POST")
-      return sendJson(response, request, 200, repositories.saveTransactionAuthorization(authorizeChange[1], await readJson(request)));
+      return sendJson(response, request, 200, repositories.saveTransactionAuthorization(authorizeChange[1], await readJson(request), brokerOnly ? "Local Broker" : "Local Auditor"));
     if (request.method === "POST" && url.pathname === "/submissions/import") {
       if (brokerOnly) return sendJson(response, request, 403, { error: "Only an Auditor workstation can import submissions." });
       const archive = await readBody(request, 50 * 1024 * 1024);
