@@ -1,7 +1,8 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
-import { pilotImport, pilotInbox, pilotTaskAction, pilotInterruptedImports, pilotRetryInterruptedImport, pilotPreviewInterruptedDiscard, pilotDiscardInterruptedImport, type InterruptedDiscardPreview, type InboxCase, type InterruptedImport } from "@/lib/pilot-client";
+import { ImportLockRecovery } from "@/components/import-lock-recovery";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { pilotImport, pilotRecoverImportLock, type ImportLockRecoveryPreview, pilotInbox, pilotTaskAction, pilotInterruptedImports, pilotRetryInterruptedImport, pilotPreviewInterruptedDiscard, pilotDiscardInterruptedImport, type InterruptedDiscardPreview, type InboxCase, type InterruptedImport } from "@/lib/pilot-client";
 
 const recoveryReasons: Record<InterruptedImport["reason"], string> = {
   EMPTY_PENDING: "No tracked Case, documents or archive found.",
@@ -19,12 +20,20 @@ type Channel = "new-business" | "policy-change";
 const available = process.env.NEXT_PUBLIC_BROKERDESK_MODE !== "broker";
 function ImportRetry({packageId,busy,onRetry}:{packageId:string;busy:boolean;onRetry:(id:string,file:File)=>Promise<void>}) {
   const [file,setFile]=useState<File>();
+  const picker=useRef<HTMLInputElement>(null),pickerId=useId(),helpId=useId();
   return <div className="pilot-task-actions" style={{display:"grid",gap:8,width:300,maxWidth:"100%"}}>
-    <label style={{minWidth:0}}>Original BDZIP
-      <input aria-label={`Original BDZIP for ${packageId}`} type="file" accept=".bdzip,.zip"
-        style={{display:"block",width:"100%"}} disabled={busy} onChange={event=>setFile(event.currentTarget.files?.[0])}/>
-    </label>
-    <button type="button" style={{justifySelf:"start"}} disabled={busy||!file}
+    <label htmlFor={pickerId}>Original BDZIP</label>
+    <input id={pickerId} ref={picker} aria-label={`Original BDZIP for ${packageId}`} aria-describedby={helpId}
+      type="file" accept=".bdzip,.zip" hidden disabled={busy}
+      onChange={event=>setFile(event.currentTarget.files?.[0])}/>
+    <button type="button" disabled={busy} aria-describedby={helpId} onClick={()=>picker.current?.click()}>
+      Choose original BDZIP
+    </button>
+    <span role="status" aria-live="polite">{file?`Selected file: ${file.name}`:"No original BDZIP selected."}</span>
+    <small id={helpId}>{busy?"An Inbox action is running. Please wait.":!file
+      ?"Choose this interrupted import's original BDZIP to enable Retry import."
+      :"The selected file will be rechecked against this interrupted import."}</small>
+    <button type="button" style={{justifySelf:"start"}} disabled={busy||!file} aria-describedby={helpId}
       onClick={()=>{if(file&&!busy)void onRetry(packageId,file);}}>Retry import</button>
   </div>;
 }
@@ -102,6 +111,13 @@ export default function PilotInbox() {
       setBusy(false);
     }
   }
+  async function recoverImportLock(preview:ImportLockRecoveryPreview) {
+    if(busy)return;
+    setBusy(true);setMessage("");
+    try {await pilotRecoverImportLock(preview);setMessage("Exited-holder lock recovered and audited. Pending files and history were preserved. Review the refreshed import before selecting Retry.");}
+    catch(error){setMessage(error instanceof Error?error.message:"Lock recovery was not confirmed. Refresh Inbox.");}
+    finally{await refresh().catch(()=>setMessage(current=>current+" Inbox refresh failed."));setBusy(false);}
+  }
   async function discardImport(preview:InterruptedDiscardPreview) {
     if(busy)return;
     setBusy(true);setMessage("");
@@ -150,6 +166,7 @@ export default function PilotInbox() {
         </div>
         <div style={{minWidth:0}}>
           <p><strong>{item.handling==="RETRY_CANDIDATE"?"Retry candidate":"Manual inspection required"}</strong></p>
+          {item.reason==="LOCK_PRESENT"&&item.package_id&&<ImportLockRecovery packageId={item.package_id} busy={busy} onRecover={recoverImportLock}/>}
           {item.handling==="RETRY_CANDIDATE"&&item.package_id&&<>
             <ImportRetry packageId={item.package_id} busy={busy} onRetry={retryImport}/>
             <ImportDiscard packageId={item.package_id} busy={busy} onDiscard={discardImport}/>

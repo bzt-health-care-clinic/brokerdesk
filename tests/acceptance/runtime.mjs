@@ -15,6 +15,19 @@ export const expected=JSON.parse(await readFile(resolve(pack,'expected/expected-
 export async function poll(fn,message,timeout=45000){const end=Date.now()+timeout;while(Date.now()<end){const value=await fn();if(value)return value;await new Promise(r=>setTimeout(r,150));}throw Error('Timed out: '+message);}
 export async function api(path){const r=await fetch(backend+path);assert.equal(r.status,200,'GET '+path);return r.json();}
 async function free(port){await new Promise((ok,fail)=>{const s=createServer();s.once('error',fail);s.listen(port,'127.0.0.1',()=>s.close(ok));});}
+// Test-owned process only. A failed termination command is accepted solely after
+// this child emits close and the owned endpoints are positively released.
+export async function stopOwnedLauncher(child,closed,{terminate,verifyReleased,timeout=10000}){
+ let terminationError,timer,exited;
+ if(child.exitCode===null&&child.signalCode===null){try{terminate(child);}catch(error){terminationError=error;}}
+ try{
+  exited=await Promise.race([closed,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('Owned launcher did not close')),timeout);})]);
+  if(child.exitCode===null&&child.signalCode===null)throw Error('Owned launcher close did not establish exit');
+  await verifyReleased();
+ }catch(error){if(terminationError)throw new AggregateError([terminationError,error],'Owned launcher shutdown was not confirmed');throw error;}
+ finally{clearTimeout(timer);}
+ return {exitCode:exited[0],signal:exited[1],terminationError:terminationError?{name:terminationError.name,code:terminationError.code??null,status:terminationError.status??null}:null};
+}
 export async function createRuntime(){
  for(const file of ['.env','.env.local','.env.development','.env.development.local']){
   try{await access(resolve(root,file));throw Error('Use a clean synthetic checkout without environment files');}catch(e){if(e.code!=='ENOENT')throw e;}
@@ -23,21 +36,23 @@ export async function createRuntime(){
  for(const port of [5183,47841])await free(port);
  const base=resolve(root,'tests/.acceptance-runs');await mkdir(base,{recursive:true});
  const run=await mkdtemp(resolve(base,'ae-')),artifacts=resolve(run,'artifacts');await mkdir(artifacts);
- const calls=[],cloudCalls=[],logs=[];let launcher,data,failNext=false;
+ const calls=[],cloudCalls=[],logs=[];let launcher,launcherClosed,data,failNext=false;
  const allowed=['PATH','Path','SystemRoot','WINDIR','TEMP','TMP','COMSPEC','PATHEXT','USERPROFILE','APPDATA','LOCALAPPDATA','BROKERDESK_LOCAL_OCR_PROVIDER','BROKERDESK_RAPIDOCR_PYTHON','BROKERDESK_RAPIDOCR_MODELS'];
  const env=Object.fromEntries(allowed.filter(k=>process.env[k]).map(k=>[k,process.env[k]]));
  async function stop(){
-  if(!launcher||launcher.exitCode!==null)return;
-  const child=launcher,closed=once(child,'close');
-  if(process.platform==='win32')execFileSync('taskkill',['/PID',String(child.pid),'/T','/F'],{windowsHide:true,stdio:'ignore'});
-  else child.kill('SIGTERM');
-  await Promise.race([closed,new Promise((_,reject)=>{const t=setTimeout(()=>reject(Error('Owned launcher did not stop')),10000);t.unref();})]);
+  if(!launcher)return;
+  const result=await stopOwnedLauncher(launcher,launcherClosed,{
+   terminate:child=>{if(process.platform==='win32')execFileSync('taskkill',['/PID',String(child.pid),'/T','/F'],{windowsHide:true,stdio:'ignore'});else child.kill('SIGTERM');},
+   verifyReleased:()=>poll(async()=>{try{await free(5183);await free(47841);return true;}catch(error){if(error.code!=='EADDRINUSE')throw error;return false;}},'closed owned launcher endpoints released',10000)
+  });
+  console.log('OWNED_LAUNCHER_STOP '+JSON.stringify(result));launcher=undefined;launcherClosed=undefined;
  }
  async function start(){
   await poll(async()=>{try{await free(5183);await free(47841);return true;}catch(e){if(e.code!=='EADDRINUSE')throw e;return false;}},'owned launcher ports released',10000);
   for(const port of [5183,47841])await free(port);
   const record={pid:null,text:''};logs.push(record);
   launcher=spawn(process.execPath,['scripts/run-local.mjs'],{cwd:root,windowsHide:true,stdio:['ignore','pipe','pipe'],env:{...env,BROKERDESK_DATA_DIR:data,BROKERDESK_LOCAL_FRONTEND_PORT:'5183',BROKERDESK_LOCAL_API_PORT:'47841',BROKERDESK_LOCAL_FRONTEND_ORIGIN:frontend,NEXT_PUBLIC_BROKERDESK_LOCAL_API_URL:backend,NEXT_TELEMETRY_DISABLED:'1'}});
+  launcherClosed=once(launcher,'close');launcherClosed.catch(()=>{});
   record.pid=launcher.pid;launcher.stdout.on('data',b=>record.text+=b);launcher.stderr.on('data',b=>record.text+=b);
   await poll(async()=>{if(launcher.exitCode!==null)throw Error('Ordinary synthetic launcher exited');try{return(await fetch(backend+'/health')).ok&&(await fetch(frontend)).ok;}catch{return false;}},'ordinary launcher ready',90000);
   const health=await(await fetch(backend+'/local-ocr/health')).json();

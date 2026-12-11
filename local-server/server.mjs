@@ -7,6 +7,7 @@ import { resolveDataPaths } from "./paths.mjs";
 import { LocalRepositories } from "./repositories.mjs";
 import { SubmissionPilotService } from "./submission-service.mjs";
 import {previewNewApps,exportNewApps} from "./newapps-export.mjs";
+import { createImportLockRecovery } from "./import-lock-recovery.mjs";
 import { listInboxRecovery } from "./inbox-recovery-view.mjs";
 import { retryInboxImport } from "./inbox-retry.mjs";
 import { previewInboxDiscard, discardInboxImport } from "./inbox-discard.mjs";
@@ -30,6 +31,7 @@ migrateLogicalDocuments(db);
 const repositories = new LocalRepositories(db, paths);
 const pilot = new SubmissionPilotService(db, paths, repositories);
 const brokerReview = new BrokerReviewService(db, repositories); // STEP2_BROKER_REVIEW_SERVICE
+const importLockRecovery = createImportLockRecovery(pilot);
 const brokerOnly = process.env.BROKERDESK_MODE === "broker";
 // Unknown temp entries can contain interrupted-import originals. Preserve on startup.
 // Explicit cleanup remains a separate user action with its existing scope.
@@ -157,6 +159,15 @@ export const server = http.createServer(async (request, response) => {
       const archive = await readBody(request, 50 * 1024 * 1024);
       const filename = url.searchParams.get("filename") || "submission.bdzip";
       return sendJson(response, request, 201, pilot.importArchive(archive, filename));
+    }
+    const recoveryLock = url.pathname.match(/^\/inbox\/interrupted-imports\/([A-Za-z0-9_-]+)\/lock-recovery$/);
+    if(recoveryLock && ["GET","POST"].includes(request.method)) {
+      if(brokerOnly)return sendJson(response,request,403,{error:"Lock recovery requires Auditor mode."});
+      pilot.assertAuditor(pilot.pilotAuditor);
+      if(request.method==="GET")return sendJson(response,request,200,importLockRecovery.preview(recoveryLock[1]));
+      const confirmation=JSON.parse((await readBody(request,16*1024)).toString("utf8"));
+      pilot.assertAuditor(pilot.pilotAuditor);
+      return sendJson(response,request,200,importLockRecovery.recover(recoveryLock[1],confirmation));
     }
     const recoveryDiscard = url.pathname.match(/^\/inbox\/interrupted-imports\/([A-Za-z0-9_-]+)\/discard$/);
     if (recoveryDiscard && ["GET","POST"].includes(request.method)) {
