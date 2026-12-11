@@ -1,0 +1,141 @@
+name: BrokerDesk Step 5B isolated acceptance (Windows Node 24)
+
+on:
+  push:
+    branches:
+      - 'ci/brokerdesk-ocr-*'
+      - feature/broker-auditor-lan-pilot
+      - fix/step5b-acceptance-20261030
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: step5b-acceptance-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  step3d-bdzip:
+    name: Original five Step 3D BDZIP cases
+    runs-on: windows-2022
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ensure no private customer data is tracked
+        run: |
+          $private = @(git ls-files '*.bdzip' '*.sqlite' '*.db' '.env' '.env.local')
+          if ($private.Count -gt 0) { throw "Private customer data is tracked: $($private.Count) files" }
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - name: Install locked dependencies
+        run: npm ci --include=dev --include=optional --no-audit --no-fund
+      - name: Node and npm versions
+        run: node --version; npm --version
+      - name: Original Step 3D five-case BDZIP end-to-end
+        run: |
+          node --experimental-transform-types --test tests/broker-step3d-vin-licence-bdzip.test.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  step5b-regressions:
+    name: Step 5B manifest and mandatory real RapidOCR
+    runs-on: windows-2022
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - name: Install locked dependencies
+        run: npm ci --include=dev --include=optional --no-audit --no-fund
+      - name: Prepare source-authored synthetic fixtures
+        run: node --experimental-transform-types scripts/prepare-test-fixtures.mjs
+      - name: Provision approved CI-only pinned RapidOCR
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          node --test tests/ci-ocr-provisioning.test.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/provision-ci-ocr.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Mandatory real RapidOCR integration
+        env:
+          BROKERDESK_LOCAL_OCR_PROVIDER: rapidocr_onnx
+        run: |
+          node --test tests/ci-ocr-readiness.test.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/verify-ci-ocr.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --experimental-transform-types --test tests/local-rapidocr-engine-smoke.test.mjs tests/local-ocr-real-engine-app-path.test.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Record pinned OCR provisioning metadata
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: step5b-ocr-provisioning
+          path: ${{ runner.temp }}/brokerdesk-ocr-provisioning-step5b-regressions.json
+          retention-days: 3
+          if-no-files-found: warn
+      - name: Reviewed Step 5B manifest and synthetic/wiring gates
+        run: node scripts/run-step5b-tests.mjs
+
+  original-layout:
+    name: Layout and geometric source regressions
+    runs-on: windows-2022
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - name: Install locked dependencies
+        run: npm ci --include=dev --include=optional --no-audit --no-fund
+      - name: Original Layout Parser
+        run: |
+          node --experimental-transform-types tests/layout-parsers.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Original Layout Boundary Safety
+        run: |
+          node --experimental-transform-types tests/layout-boundary-safety.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Original signed application OCR regression
+        run: |
+          node --experimental-transform-types tests/signed-application-ocr.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  typescript-build:
+    name: TypeScript and Windows production build
+    runs-on: windows-2022
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - name: Install locked dependencies
+        run: npm ci --include=dev --include=optional --no-audit --no-fund
+      - name: TypeScript semantic check
+        run: |
+          & .\node_modules\.bin\tsc.cmd --noEmit
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Production build
+        run: |
+          npm run build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

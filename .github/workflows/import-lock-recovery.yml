@@ -1,0 +1,106 @@
+name: BrokerDesk local import-lock recovery
+'on':
+  push:
+    branches:
+      - ci/brokerdesk-ocr-import-lock-*
+  pull_request:
+    branches:
+      - main
+      - ci/brokerdesk-ocr-rc-20261207-ffce3ad3
+  workflow_dispatch: null
+permissions:
+  contents: read
+concurrency:
+  group: import-lock-recovery-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  local-holder:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - name: Verify supported private Windows test storage and browser prerequisite
+        run: |
+          if (-not $env:LOCALAPPDATA) { throw 'Private local app data prerequisite missing' }
+          $taskTemp = Join-Path $env:LOCALAPPDATA ('Temp\BrokerDeskImportLockCI-' + $env:GITHUB_RUN_ID)
+          New-Item -ItemType Directory -Path $taskTemp -Force | Out-Null
+          "TEMP=$taskTemp" >> $env:GITHUB_ENV
+          "TMP=$taskTemp" >> $env:GITHUB_ENV
+          $chrome = @("$env:ProgramFiles\Google\Chrome\Application\chrome.exe", "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe") | Where-Object { Test-Path -LiteralPath $_ }
+          if (-not $chrome) { throw 'Installed supported Chrome prerequisite missing; do not silently install or substitute' }
+          & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command '$PSVersionTable.PSVersion.ToString()'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Install locked application dependencies
+        run: npm ci --include=dev --include=optional --no-audit --no-fund
+      - name: Prepare source-authored synthetic fixtures
+        run: node --experimental-transform-types scripts/prepare-test-fixtures.mjs
+      - name: Exact standalone 13-file composition, real Windows owner and recovery regressions
+        run: |
+          node --experimental-transform-types --disable-warning=ExperimentalWarning --test --test-concurrency=1 --test-timeout=90000 --test-reporter=tap tests/import-lock-recovery.test.mjs tests/package-operation-locks.test.mjs tests/retry-interrupted-import.test.mjs tests/inbox-retry.test.mjs tests/inbox-discard.test.mjs tests/inbox-recovery-readonly.test.mjs *> "$env:RUNNER_TEMP\import-lock-node.tap"
+          $testExit = $LASTEXITCODE
+          Get-Content "$env:RUNNER_TEMP\import-lock-node.tap" -Tail 20
+          if ($testExit -ne 0) { exit $testExit }
+          $tap = Get-Content "$env:RUNNER_TEMP\import-lock-node.tap" -Raw
+          foreach ($expected in @('# tests 63', '# pass 63', '# fail 0', '# skipped 0')) {
+            if ($tap -notmatch ('(?m)^' + [regex]::Escape($expected) + '\r?$')) { throw 'Review composition/count mismatch; no skip or reduced gate accepted' }
+          }
+      - name: Reuse reviewed pinned Playwright peer policy without changing lockfile
+        run: |
+          $browserVersion = node --input-type=module -e "import fs from 'node:fs'; const l=JSON.parse(fs.readFileSync('package-lock.json')); const p=l.packages['node_modules/next'].peerDependencies['@playwright/test']; const m=/^\^?(\d+\.\d+\.\d+)$/.exec(p); if(!m) throw Error('Review browser version range'); console.log(m[1]);"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm install --no-save --package-lock=false --ignore-scripts --no-audit --no-fund "playwright@$browserVersion"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git diff --exit-code -- package.json package-lock.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Read-only synthetic platform diagnostics and browser response observation
+        run: |-
+          $diagnostic = Join-Path $env:RUNNER_TEMP 'import-lock-environment-diagnostic.mjs'
+          @'
+          import {mkdtempSync,rmSync} from 'node:fs';import {tmpdir} from 'node:os';import {join,resolve,basename,sep} from 'node:path';import {pathToFileURL} from 'node:url';import {spawnSync} from 'node:child_process';
+          const here=pathToFileURL(process.cwd()+'/'),{openDatabase}=await import(new URL('local-server/database.mjs',here)),{acquirePackageOperationLock,releasePackageOperationLock}=await import(new URL('local-server/package-operation-locks.mjs',here));
+          const root=mkdtempSync(join(tmpdir(),'bd-owner-ci-env-')),file=join(root,'synthetic.db'),db=openDatabase(file);
+          try{const lock=acquirePackageOperationLock(db,'SYNTHETIC_DIAGNOSTIC','IMPORT'),url=new URL('local-server/lock-owner-process.mjs',here).href;
+          const code="import {DatabaseSync} from 'node:sqlite';import {probeLockOwner,captureCurrentLockOwner} from "+JSON.stringify(url)+";const db=new DatabaseSync(process.argv[1]);const row=db.prepare('SELECT identity_json FROM package_operation_lock_owners').get();const old=row?JSON.parse(row.identity_json):null,self=captureCurrentLockOwner(db);console.log(JSON.stringify({captured:!!old,selfCaptured:!!self,contextEqual:self&&old?Object.fromEntries(['machine','boot','volume','database'].map(k=>[k,self[k]===old[k]])):null,result:old?probeLockOwner(db,old):null}));db.close();";
+          const keys=['PATH','Path','SystemRoot','WINDIR','TEMP','TMP','COMSPEC','PATHEXT','USERPROFILE','HOME','APPDATA','LOCALAPPDATA'],filtered=Object.fromEntries(keys.filter(k=>process.env[k]).map(k=>[k,process.env[k]]));
+          for(const[name,env]of[['full',process.env],['launcher-filtered',filtered]]){const r=spawnSync(process.execPath,['--input-type=module','-e',code,file],{env,encoding:'utf8',timeout:25000,windowsHide:true});console.log('OWNER_CI_ENV '+JSON.stringify({name,exit:r.status,errorCode:r.error?.code??null,result:r.stdout?.trim(),standardWindowsKeys:Object.fromEntries(['COMPUTERNAME','SystemDrive','ProgramFiles','PSModulePath','PROCESSOR_ARCHITECTURE'].map(k=>[k,!!env[k]]))}));}
+          releasePackageOperationLock(db,'SYNTHETIC_DIAGNOSTIC',lock.owner_token);
+          }finally{db.close();if(!resolve(root).startsWith(resolve(tmpdir())+sep)||!basename(root).startsWith('bd-owner-ci-env-'))throw Error('Unexpected synthetic cleanup path');rmSync(root,{recursive:true,force:true});}
+          '@ | Set-Content -LiteralPath $diagnostic
+          node --experimental-transform-types $diagnostic
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $observer = Join-Path $env:RUNNER_TEMP 'import-lock-readonly-observer.mjs'
+          @'
+          import {pathToFileURL} from 'node:url';import {resolve} from 'node:path';
+          const real=await import(pathToFileURL(process.env.BROKERDESK_REAL_PLAYWRIGHT_MODULE||resolve('node_modules/playwright/index.mjs')).href);
+          // Read-only observer: no request/response/selector/timeout/permission/result changes.
+          export const chromium={launch:async options=>{const browser=await real.chromium.launch(options),create=browser.newContext.bind(browser);browser.newContext=async(...args)=>{const context=await create(...args);context.on('page',page=>page.on('response',async response=>{try{if(response.request().method()==='GET'&&new URL(response.url()).pathname.endsWith('/lock-recovery')){const value=await response.json();console.log('OWNER_CI_RESPONSE '+JSON.stringify({status:response.status(),owner_state:value.owner_state??null,reason:value.reason??null,error:value.error??null,confirmation_available:typeof value.confirmation_version==='string',execution_authorized:value.execution_authorized??null}));}}catch{console.log('OWNER_CI_RESPONSE unavailable');}}));return context;};return browser;}};
+          '@ | Set-Content -LiteralPath $observer
+          "BROKERDESK_PLAYWRIGHT_MODULE=$observer" >> $env:GITHUB_ENV
+      - name: Actual normal launcher and synthetic Auditor Inbox, headless Chrome, zero retries
+        timeout-minutes: 8
+        run: |
+          node --experimental-transform-types --disable-warning=ExperimentalWarning tests/import-lock-recovery.browser.mjs *> "$env:RUNNER_TEMP\import-lock-browser.log"
+          $testExit = $LASTEXITCODE
+          Select-String -LiteralPath "$env:RUNNER_TEMP\import-lock-browser.log" -Pattern "OWNER_CI_RESPONSE|PASS OWNER_UI|OWNER_UI_ERROR" | ForEach-Object { $_.Line }
+          Get-Content "$env:RUNNER_TEMP\import-lock-browser.log" -Tail 20
+          if ($testExit -ne 0) {
+            $owned = Get-ChildItem -LiteralPath $env:TEMP -Directory -Filter 'bd-owner-inbox-ui-*' | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+            if ($owned) {
+              foreach ($leaf in @('synthetic-ui.txt','launcher.log')) {
+                $proof = Join-Path $owned.FullName $leaf
+                if (Test-Path -LiteralPath $proof) { Write-Output ('OWNED_SYNTHETIC_DIAGNOSTIC '+$leaf); Get-Content -LiteralPath $proof -Tail 60 }
+              }
+            }
+            exit $testExit
+          }
+          $log = Get-Content "$env:RUNNER_TEMP\import-lock-browser.log" -Raw
+          if ($log -notmatch 'OWNER_UI_RESULT.*"passed":8' -or $log -notmatch 'OWNER_UI_OWNED_RESOURCES_CLOSED') { throw 'Missing full application or cleanup evidence' }

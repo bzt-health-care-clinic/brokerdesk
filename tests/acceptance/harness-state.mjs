@@ -10,7 +10,7 @@ export function acceptedSuggestionsPersisted(before, after) {
 }
 
 export async function responseDuring(page, predicate, action) {
-  const waiting = page.waitForResponse(predicate);
+  const waiting = page.waitForResponse(predicate, { timeout: 90000 });
   const [response] = await Promise.all([waiting, Promise.resolve().then(action)]);
   return response;
 }

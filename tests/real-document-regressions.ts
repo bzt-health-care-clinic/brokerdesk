@@ -1,3 +1,4 @@
+import {reviewKeyInDates} from "../lib/keyin-date-review.ts";
 import assert from "node:assert/strict";
 import { createBlankAutoCase, createBlankHabCase } from "../lib/case-factories.ts";
 import { classifyDocument } from "../lib/document-ingestion.ts";
@@ -71,7 +72,9 @@ hab.payment.total_cost = 1485;
 assert.equal(reviewUploadedDocuments(hab, []).alerts.some(a => a.code === "MONTHLY_PAYMENT_FEE_REVIEW"), true);
 const signPacket = record("SIGN_PACKET_SYNTHETIC", "HAB_APPLICATION",
   "APPLICANT'S SIGNATURE 2026/10/06\nSigned At: 09-30-2026 07:18 PM");
-assert.equal(reviewUploadedDocuments(hab, [signPacket]).alerts.some(a => a.code === "SIGNATURE_DATE_REVIEW"), true);
+// Printed form/audit text is not a verified completed signature date.
+assert.equal(reviewKeyInDates(hab,[signPacket]).findings[0].status,"UNVERIFIED");
+assert.equal(reviewUploadedDocuments(hab, [signPacket]).alerts.some(a => a.code === "SIGNATURE_DATE_REVIEW"), false);
 assert.equal(reviewUploadedDocuments(hab, [record("SIGNED_SAME_DAY", "HAB_APPLICATION",
   "APPLICANT'S SIGNATURE 2026/10/06\nSigned At: 10-06-2026 07:18 PM")]).alerts.some(a => a.code === "SIGNATURE_DATE_REVIEW"), false);
 

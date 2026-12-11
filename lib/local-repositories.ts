@@ -35,7 +35,7 @@ export class HttpDocumentRepository implements DocumentRepository {
   replace(recordId: string, file: File, replacement: UploadedDocumentRecord) { const body = new FormData(); body.append("file", file); body.append("record", JSON.stringify(replacement)); return request<UploadedDocumentRecord>(`/documents/${encodeURIComponent(recordId)}/replace`, { method: "POST", body }); }
   async delete(recordId: string) { await request(`/documents/${encodeURIComponent(recordId)}`, { method: "DELETE" }); }
   openUrl(recordId: string) { return `${API}/documents/${encodeURIComponent(recordId)}/file`; }
-  async fetchFile(record: UploadedDocumentRecord) { const response = await fetch(this.openUrl(record.id)); if (!response.ok) throw new Error("Saved document is unavailable."); return new File([await response.blob()], record.fileName, { type: record.mimeType }); }
+  async fetchFile(record: UploadedDocumentRecord) { const response = await fetch(this.openUrl(record.id), { cache: "no-store" }); if (!response.ok) throw new Error("Saved document is unavailable."); return new File([await response.blob()], record.fileName, { type: record.mimeType }); }
 }
 
 export class HttpNoteRepository implements NoteRepository {

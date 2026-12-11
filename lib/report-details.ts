@@ -1,5 +1,5 @@
 import type { FieldEvidence, ParsedSource, RawExtractedDocument } from "./extraction-types.ts";
-import { reportIdentity, savedPageText } from "./report-boundaries.ts";
+import { reportHeader, reportIdentity, savedPageText } from "./report-boundaries.ts";
 
 const textOf = (raw: RawExtractedDocument) => raw.text || raw.rawText || raw.pages?.map(savedPageText).join("\n") || "";
 export const reportRaw = (raw: RawExtractedDocument): RawExtractedDocument => ({ ...raw, text: textOf(raw), pages: raw.pages?.map(page => ({ ...page, text: savedPageText(page) })) });
@@ -85,6 +85,32 @@ export function enrichDriverReport(parsed: ParsedSource, raw: RawExtractedDocume
   if (identity.reportId) parsed.data.reportId = identity.reportId;
   if (identity.reportDate) parsed.data.reportDate = identity.reportDate;
   for (const field of ["licenceNumber", "driverName", "reportId", "reportDate"]) if (parsed.data[field]) parsed.fieldEvidence[field] = evidence(raw, String(parsed.data[field]));
+  if (parsed.documentType === "DASH") {
+    // A normalized licence is not source text. Locate the original labelled
+    // token in this report's own page headers, never in claim/operator rows.
+    const candidates = (raw.pages ?? []).flatMap(page => {
+      const pageText = savedPageText(page);
+      if (!reportIdentity(pageText).licence) return [];
+      return [...reportHeader(pageText).matchAll(/^[ \t]*(?:report subject licence|licence number|driver licence|DLN|DL)(?:[ \t]*:[ \t]*|[ \t]+|[ \t]*\n[ \t]*)([^\n]+)/gim)].map(match => {
+        const original = match[1].trim();
+        const licence = original.toUpperCase().replace(/\s+(?:Ontario|Expiry\s+Date.*)$/i, "").replace(/[ -]/g, "");
+        const blocks = page.blocks?.filter(block => block.text.includes(original)) ?? [];
+        return { licence, evidence: { page: page.pageNumber ?? page.page, text: original,
+          confidence: page.confidence ?? raw.confidence,
+          boundingBox: blocks.length === 1 ? blocks[0].boundingBox : undefined } };
+      });
+    });
+    delete parsed.data.licenceNumber;
+    parsed.fieldEvidence.licenceNumber = candidates.map(candidate => candidate.evidence);
+    const values = new Set(candidates.map(candidate => candidate.licence));
+    if (identity.licence && values.size === 1 && values.has(identity.licence) &&
+        candidates.every(candidate => Number.isInteger(candidate.evidence.page) && candidate.evidence.page! > 0)) {
+      parsed.data.licenceNumber = identity.licence;
+    } else {
+      parsed.warnings.push({ code: "NEEDS_REVIEW", field: "licenceNumber", severity: "medium",
+        message: "DASH report-subject licence evidence is missing, conflicting or has no physical page; no licence selected. Review the original report header." });
+    }
+  }
   if (parsed.documentType === "MVR") {
     if (parsed.data.demeritPoints !== undefined) {
       const points = reportNumber(parsed.data.demeritPoints);

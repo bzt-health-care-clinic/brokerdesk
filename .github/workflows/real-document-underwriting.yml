@@ -2,7 +2,12 @@ name: BrokerDesk real-document-derived synthetic regressions
 on:
   push:
     branches:
+      - feature/auditor-step4b
+      - feature/broker-step4a-ui
+      - feature/broker-review-step3e
       - 'review/real-document-underwriting-*'
+      - feature/broker-auditor-lan-pilot
+      - fix/step5b-acceptance-20261030
   pull_request:
     branches:
       - main
@@ -28,6 +33,8 @@ jobs:
           cache: npm
       - name: Install locked dependencies
         run: npm ci --include=dev --include=optional --no-audit --no-fund
+      - name: Prepare source-authored synthetic fixtures
+        run: node --experimental-transform-types scripts/prepare-test-fixtures.mjs
       - name: TypeScript check
         run: |
           & .\node_modules\.bin\tsc.cmd --noEmit

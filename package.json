@@ -14,11 +14,14 @@
     "local:full": "node scripts/run-local.mjs --full",
     "local:storage": "node local-server/server.mjs",
     "lint": "eslint . --ignore-pattern dist --ignore-pattern .next",
-    "db:generate": "drizzle-kit generate"
+    "db:generate": "drizzle-kit generate",
+    "broker:local": "node scripts/run-local.mjs --broker",
+    "test:fixtures": "node --experimental-transform-types scripts/prepare-test-fixtures.mjs"
   },
   "dependencies": {
     "@base-ui/react": "^1.7.0",
     "@hookform/resolvers": "^5.7.1",
+    "@napi-rs/canvas": "0.1.100",
     "@shadcn/react": "^0.3.0",
     "class-variance-authority": "0.7.1",
     "clsx": "2.1.1",

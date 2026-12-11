@@ -72,8 +72,10 @@ try {
   assert.equal(verified.signed_evidence_start_page, 1);
   assert.equal(verified.signed_evidence_end_page, 4);
 
-  // 2. DB round-trip: save first, then audit (the order page.tsx uses)
-  repositories.upsertCase({ case: verified }, "UPDATE_CASE", { trustedSignature: true });
+  // 2. Signed draft storage is separate from permission to enter Ready/Keyed.
+  // Keep the pure transition assertions above; dates are deliberately absent here.
+  repositories.upsertCase({ case: {...verified,status:"incomplete"} }, "UPDATE_CASE", { trustedSignature: true });
+  assert.throws(()=>repositories.upsertCase({case:verified},"UPDATE_CASE",{trustedSignature:true}),/Key-in date review/);
   repositories.recordAction("SIGNED_VERIFIED", verified.case_id, null, { documentId: "FILE-1", logicalDocumentId: "SEC-1", verifiedAt: TS });
   const persisted = repositories.getCase(verified.case_id);
   assert.equal(persisted.signed, true);

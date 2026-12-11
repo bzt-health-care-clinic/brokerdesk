@@ -1,3 +1,4 @@
+import {checkOpcfSupport,opcf43UsedVehicleStops,opcf43ConditionNotices} from "./intake-support-evidence.ts";
 import type { Alert, InsuranceCase } from "./insurance-types.ts";
 import type { DocumentType, UploadedDocumentRecord } from "./extraction-types.ts";
 import { estimateBrokerFee } from "./monthly-payment.ts";
@@ -6,8 +7,6 @@ export interface UnderwritingReviewResult { alerts: Alert[]; fingerprints: Recor
 const nonPaymentCancellation = /\bcancell?ed\s*(?:[-—–:]\s*)?(?:due\s+to\s+)?(?:default(?:ing)?\s+(?:policy\s+)?payment|non[-\s]?payment|failure\s+to\s+pay|for\s+non[-\s]?payment)\b/i;
 const uwLicenceMessage = /prior\s+insurance\s+history\s+does\s+not\s+support\s+licensed?\s+date/i;
 const multilineMessage = /multi[-\s]?line\s+discount\s+is\s+provided/i;
-const signatureDate = /APPLICANT['’]?S[\s\S]{0,120}?SIGNATURE[\s\S]{0,420}?(20\d{2}[\/-]\d{2}[\/-]\d{2})/i;
-const auditSignDate = /Signed\s+At\s*:\s*(\d{2}-\d{2}-20\d{2})/i;
 const documentTypeForPage = (record: UploadedDocumentRecord, page: number): DocumentType => {
   const section = (record.logicalDocuments ?? []).find(section =>
     section.presenceStatus === "FOUND" && (section.startPage ?? 1) <= page && (section.endPage ?? section.startPage ?? 1) >= page);
@@ -30,14 +29,6 @@ function reviewAlert(
   code: Alert["code"], severity: Alert["severity"], message: string, resolved = false,
 ): Alert {
   return { id: `underwriting-${code}`, code, severity, message, resolved };
-}
-function normalizeFormDate(value: string) {
-  const [year, month, day] = value.replaceAll("/", "-").split("-");
-  return `${year}-${month}-${day}`;
-}
-function normalizeAuditDate(value: string) {
-  const [month, day, year] = value.split("-");
-  return `${year}-${month}-${day}`;
 }
 
 /**
@@ -68,8 +59,11 @@ export function reviewUploadedDocuments(item: InsuranceCase, records: UploadedDo
       // Two different phrasings describe the SAME cancellation fact: do not
       // manufacture a source conflict. One review item with both source labels.
       const origins = [...new Set(cancellation.map(entry => entry.label))].sort();
+      // A Broker and an Auditor give the SAME source file different local
+      // document IDs during BDZIP import. Bind review to immutable file bytes,
+      // page and source category, never a workstation-specific database ID.
       const fingerprint = cancellation.map(entry =>
-        `${entry.documentId}:${entry.sourceHash}:${entry.page}`).sort().join("|");
+        `${entry.sourceHash}:${entry.page}:${entry.label}`).sort().join("|");
       fingerprints.PRIOR_NONPAYMENT_CANCELLATION_REVIEW = fingerprint;
       const reviewed = (item.broker_overrides ?? []).some(override =>
         override.alert_code === "PRIOR_NONPAYMENT_CANCELLATION_REVIEW" &&
@@ -89,20 +83,6 @@ export function reviewUploadedDocuments(item: InsuranceCase, records: UploadedDo
     if (homeQuoteHasMultiLine) alerts.push(reviewAlert("MULTILINE_DISCOUNT_SUPPORT_REVIEW", "medium",
       "Home quote includes a multi-line discount. Review required matching named insured and eligible auto-policy proof; another customer's auto policy cannot substantiate this discount."));
   }
-  if (item.case_type === "new_home" || item.case_type === "new_auto") {
-    for (const record of records) {
-      if (!(record.documentType === "HAB_APPLICATION" || record.documentType === "AUTO_APPLICATION" ||
-          (record.logicalDocuments ?? []).some(x => x.documentType === "HAB_APPLICATION" || x.documentType === "AUTO_APPLICATION"))) continue;
-      const pages = activeTexts(record);
-      const formDate = pages.map(p => p.text.match(signatureDate)?.[1]).find(Boolean);
-      const auditDate = pages.map(p => p.text.match(auditSignDate)?.[1]).find(Boolean);
-      if (formDate && auditDate && normalizeFormDate(formDate) !== normalizeAuditDate(auditDate)) {
-        alerts.push(reviewAlert("SIGNATURE_DATE_REVIEW", "medium",
-          "Application form signature date differs from electronic signing audit timestamp. Visually review the signed page and audit trail; never auto-change a signature date."));
-        break;
-      }
-    }
-  }
   // Formula display is a broker estimate, not an insurer-approved finance tariff.
   const premium = item.payment.annual_premium ?? item.premium.quoted_annual;
   if ((item.case_type === "new_auto" || item.case_type === "new_home") &&
@@ -112,6 +92,9 @@ export function reviewUploadedDocuments(item: InsuranceCase, records: UploadedDo
       alerts.push(reviewAlert("MONTHLY_PAYMENT_FEE_REVIEW", "medium",
         "Stored payment total differs from the broker worksheet estimate. Check carrier finance fees, payment schedule and tax; the worksheet is guidance, not an insurer tariff."));
     }
+  }
+  for(const finding of [...checkOpcfSupport(item,records).filter(issue=>issue.code.startsWith("INTAKE_OPCF43_")),...opcf43ConditionNotices(item),...opcf43UsedVehicleStops(item)]){
+    alerts.push({id:"opcf43-keyin-"+finding.code+"-"+(finding.vehicle_id??"target"),code:"SUPPORTING_DOCUMENT_MISSING",severity:finding.code==="OPCF43_USED_VEHICLE_STOP"?"high":"medium",message:finding.message,field:finding.field,resolved:false});
   }
   return { alerts, fingerprints };
 }

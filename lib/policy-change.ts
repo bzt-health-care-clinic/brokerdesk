@@ -1,28 +1,11 @@
-import type { Alert, InsuranceCase, PolicyChange, PolicyChangeTransactionType } from "./insurance-types.ts";
+import type { Alert, InsuranceCase, PolicyChange } from "./insurance-types.ts";
 
-export const POLICY_CHANGE_TRANSACTIONS: PolicyChangeTransactionType[] = ["VEHICLE_SUBSTITUTION", "ADD_VEHICLE", "DELETE_VEHICLE", "ADD_DRIVER", "DELETE_DRIVER", "DRIVER_REASSIGNMENT", "NAME_CHANGE", "ADDRESS_CHANGE", "VEHICLE_USE_CHANGE", "ANNUAL_KM_CHANGE", "COMMUTE_CHANGE", "COVERAGE_CHANGE", "DEDUCTIBLE_CHANGE", "LESSOR_CHANGE", "LIENHOLDER_CHANGE", "PAYMENT_CHANGE", "CANCELLATION", "ENDORSEMENT_CHANGE", "OPCF16_ADD", "OPCF16_REMOVE", "OPCF16_REINSTATE", "OPCF17_ADD", "OPCF17_REMOVE", "OPCF17_REINSTATE", "OTHER_POLICY_CHANGE"];
+import { POLICY_CHANGE_TRANSACTIONS, normalizePolicyChangeTransactions } from "./policy-change-transactions.mjs";
+export { POLICY_CHANGE_TRANSACTIONS, normalizePolicyChangeTransactions };
 export const POLICY_CHANGE_SECTION_ORDER = ["BASIC_INFORMATION", "CURRENT_POLICY_STATE", "REQUESTED_CHANGE", "RESULTING_POLICY_STATE", "DRIVER_VEHICLE_IMPACT", "COVERAGES_ENDORSEMENTS", "UW_BACKDATE", "NOTES", "PAYMENT_PREMIUM_IMPACT"] as const;
 export const isPolicyChange = (item: InsuranceCase) => item.case_type === "auto_policy_change" || item.case_type === "home_policy_change";
 export function createDefaultPolicyChangeState(effectiveDate = ""): PolicyChange { return { requested_action: "", vehicle_or_property: "", add: [], remove: [], keep: [], confirm: [], transaction_types: [], change_effective_date: effectiveDate, current_policy_state: {}, requested_changes: [], resulting_policy_state: {}, endorsement_changes: [], uw_required: false, uw_status: "NOT_REQUIRED", notes: "" }; }
 
-export function normalizePolicyChangeTransactions(finalIntent: string, explicit: PolicyChangeTransactionType[] = []) {
-  if (explicit.length) return [...new Set(explicit)];
-  const text = finalIntent.toLowerCase();
-  if (/replace|substitut/.test(text)) return ["VEHICLE_SUBSTITUTION" as const];
-  if (/add.*vehicle/.test(text)) return ["ADD_VEHICLE" as const];
-  if (/(delete|remove).*vehicle/.test(text)) return ["DELETE_VEHICLE" as const];
-  if (/add.*driver/.test(text)) return ["ADD_DRIVER" as const];
-  if (/(delete|remove).*driver/.test(text)) return ["DELETE_DRIVER" as const];
-  if (/reassign.*driver|driver.*reassign/.test(text)) return ["DRIVER_REASSIGNMENT" as const];
-  if (/name\s+change|change\s+(?:the\s+)?(?:legal\s+)?name/.test(text)) return ["NAME_CHANGE" as const];
-  if (/address/.test(text)) return ["ADDRESS_CHANGE" as const];
-  if (/annual.*km/.test(text)) return ["ANNUAL_KM_CHANGE" as const];
-  if (/commut/.test(text)) return ["COMMUTE_CHANGE" as const];
-  if (/use/.test(text)) return ["VEHICLE_USE_CHANGE" as const];
-  if (/cancel/.test(text)) return ["CANCELLATION" as const];
-  if (/payment|bank|credit card/.test(text)) return ["PAYMENT_CHANGE" as const];
-  return ["OTHER_POLICY_CHANGE" as const];
-}
 
 const issue = (code: Alert["code"], severity: Alert["severity"], message: string, field: string): Alert => ({ id: `policy-change-${code}-${field}`, code, severity, message, field, resolved: false });
 const received = (data: InsuranceCase, category: string) => data.documents.some((document) => document.category === category && document.received);
@@ -59,12 +42,19 @@ function uniqueVehicle(data: InsuranceCase, change: { subject_id?: string; subje
   return matches.length === 1 ? matches[0] : undefined;
 }
 
+function matchesDriver(driver: InsuranceCase["drivers"][number], change: { subject_id?: string; subject_name?: string }) {
+  // Missing IDs are not an identity match. An invalid explicit ID must not
+  // fall back to a name that happens to match somebody else.
+  return change.subject_id ? driver.id === change.subject_id :
+    Boolean(change.subject_name && driver.name === change.subject_name);
+}
+
 export function applyPolicyChangeState(data: InsuranceCase): InsuranceCase {
   if (!data.policy_change) return data; const next = structuredClone(data);
   for (const change of next.policy_change!.requested_changes ?? []) {
-    if (change.type === "DELETE_DRIVER") { const matches = next.drivers.filter(driver => driver.id === change.subject_id || driver.name === change.subject_name); if (matches.length === 1) next.drivers = next.drivers.filter(driver => driver !== matches[0]); }
+    if (change.type === "DELETE_DRIVER") { const matches = next.drivers.filter(driver => matchesDriver(driver, change)); if (matches.length === 1) next.drivers = next.drivers.filter(driver => driver !== matches[0]); }
     if (change.type === "DELETE_VEHICLE") { const vehicle = uniqueVehicle(next, change); if (vehicle) next.vehicles = next.vehicles.filter(item => item !== vehicle); }
-    if (change.type === "DRIVER_REASSIGNMENT") { const matches = next.drivers.filter(driver => driver.id === change.subject_id || driver.name === change.subject_name); const vehicle = next.vehicles.filter(item => item.id === change.new_value || item.vin === change.new_value); if (matches.length === 1 && vehicle.length === 1) matches[0].assigned_vehicle = vehicle[0].vin; }
+    if (change.type === "DRIVER_REASSIGNMENT") { const matches = next.drivers.filter(driver => matchesDriver(driver, change)); const vehicle = typeof change.new_value === "string" && change.new_value.trim() ? next.vehicles.filter(item => item.id === change.new_value || item.vin === change.new_value) : []; if (matches.length === 1 && vehicle.length === 1) matches[0].assigned_vehicle = vehicle[0].vin; }
     const vehicle = uniqueVehicle(next, change);
     if (change.type === "ANNUAL_KM_CHANGE" && vehicle && Number.isFinite(Number(change.new_value))) vehicle.annual_km = Number(change.new_value);
     if (change.type === "COMMUTE_CHANGE" && vehicle && Number.isFinite(Number(change.new_value))) vehicle.commute_km = Number(change.new_value);
