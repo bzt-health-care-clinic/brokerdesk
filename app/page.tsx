@@ -14,6 +14,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
 import { IngestionPanel } from "@/components/ingestion-panel";
+import { PreviouslyKeyedNotice } from "@/components/previously-keyed-notice";
 import { SubmissionPanel } from "@/components/submission-panel";
 import { BrokerIntakePanel } from "@/components/broker-intake-panel";
 import { AuditorWorksheetPanel } from "@/components/auditor-worksheet-panel";
@@ -597,6 +598,7 @@ export default function Home() {
               else if (field.includes("payment")) setActiveTab("payment");
               else setActiveTab("overview");
             }} />}
+          {!brokerMode && <PreviouslyKeyedNotice status={caseData.status} blockers={completionBlockers} />}
           {!brokerMode&&<><div className="panel-heading"><div><p className="eyebrow">Rule engine</p><h1>QA review</h1></div><div className="alert-total" aria-label={`${activeAlerts.length} active review items`}>{activeAlerts.length}</div></div>
           {!validationStarted ? <div className="validation-not-started"><ShieldCheck /><strong>Validation not started</strong><p>Upload documents or start key-in to begin validation.</p></div> : <><ReviewGroup title="Critical issues" count={critical.length} tone="critical">{critical.length ? critical.map((item, index) => <AlertCard key={`${item.id}-${index}`} alert={item} data={caseData} onResolve={resolveAlert} onOverride={overrideAlert} />) : <EmptyReview label="No critical issues" />}</ReviewGroup><ReviewGroup title="Missing / confirm" count={confirm.length} tone="confirm">{confirm.length ? confirm.map((item, index) => <AlertCard key={`${item.id}-${index}`} alert={item} data={caseData} onResolve={resolveAlert} onOverride={overrideAlert} />) : <EmptyReview label="Nothing awaiting confirmation" />}</ReviewGroup></>}
           {validationStarted && manualDecisionCandidates.length > 0 && <div className="manual-evidence-decision">
