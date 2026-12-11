@@ -5,7 +5,8 @@ export function signingRecordReminder(record:UploadedDocumentRecord):{status:'OB
  if(!record.sourceHash||record.currentSourceHash!==record.sourceHash||record.staleExtraction)return manual('Current saved source is unavailable or changed.');
  const pages=record.packagePages??[];
  if(!pages.length||pages.some(p=>p.extractionProvider!=='embedded_pdf_text'||p.extractionStatus!=='COMPLETE'))return manual('Scanned, incomplete or unreadable file: inspect the original manually.');
- const texts=pages.map(p=>(p.text??'').replace(/View History[\s\S]*?(?=Signer Information|$)/gi,''));
+ const hiddenHistory:string[]=[];
+ const texts=pages.map(p=>(p.text??'').replace(/View History[\s\S]*?(?=Signer Information|$)/gi,history=>{hiddenHistory.push(history);return '';}));
  const ids=texts.flatMap(t=>[...t.matchAll(/Document ID:\s*([^\s]+)/g)].map(m=>m[1]));
  const codes=texts.flatMap(t=>[...t.matchAll(/Document Code:\s*([^\s]+)/g)].map(m=>m[1]));
  if(!ids.length||new Set(ids).size!==1||codes.length!==1||codes[0]!==ids[0])return manual('Document ID / Document Code missing or inconsistent.');
@@ -21,6 +22,14 @@ export function signingRecordReminder(record:UploadedDocumentRecord):{status:'OB
    if(found.has(code)&&found.get(code)!==at)return manual('Conflicting signing records for one party code.');
    found.set(code,at);locations.add(pages[index].page);
   }
+ }
+ // A complete new/conflicting signer-like block inside a history region has no
+ // reliable event boundary. Do not silently turn its removal into a complete count.
+ for(const history of hiddenHistory)for(const block of history.split(/Signer Code:\s*/).slice(1)){
+  const code=block.match(/^(\S+)(?=\s+Signer Name:)/)?.[1],type=block.match(/Sign Type:\s*([^\n]*?)(?:Text Signature|$)/im)?.[1]?.trim();
+  const at=block.match(/Signed At:\s*([^\n]*?)(?:Sign Expired:|$)/im)?.[1]?.trim();
+  if(code&&type==='Signature'&&at&&/\d.*\d{1,2}:\d{2}/.test(at)&&(!found.has(code)||found.get(code)!==at))
+   return manual('Signing record boundary is unclear inside View History; inspect this file manually.');
  }
  return {status:'OBSERVED',count:found.size,pages:[...locations],reason:'Record count only; no name/identity match, signature authenticity or date verification.'};
 }
