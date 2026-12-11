@@ -24,14 +24,15 @@ try {
 import React, {useState} from 'react';
 import {createRoot} from 'react-dom/client';
 import {AuditorWorksheetPanel} from ${JSON.stringify(resolve('components/auditor-worksheet-panel.tsx'))};
-import {createBlankAutoCase} from ${JSON.stringify(resolve('lib/case-factories.ts'))};
+import {SubmissionPanel} from ${JSON.stringify(resolve('components/submission-panel.tsx'))};
+import {createBlankPolicyChangeCase,createBlankAutoCase} from ${JSON.stringify(resolve('lib/case-factories.ts'))};
 import {buildStructuredAuditorSheet, structuredSheetText} from ${JSON.stringify(resolve('lib/auditor-structured-sheet.mjs'))};
 const sheet={sourceCaseId:'SYNTHETIC',sourceReviewHash:'synthetic-hash',brokerReview:'BROKER_CONFIRMED',sections:[{id:'policy',title:'Policy',rows:[{id:'policy.company',label:'Insurance company',value:'HISTORICAL-CARRIER',originalValue:'HISTORICAL-CARRIER',source:'Broker confirmed entry',evidencePresent:false},{id:'policy.number',label:'Policy #',value:'SYNTHETIC-POLICY',originalValue:'SYNTHETIC-POLICY',source:'Broker confirmed entry',evidencePresent:false}]}]};
 const review={packageId:'SYNTHETIC-PACKAGE',brokerId:'SYNTHETIC-BROKER',finalizedAt:'2026-11-30T17:00:00Z',reviewedHash:'synthetic-hash',sheet};
 window.calls=[];window.copies=[];window.expectedCopy=structuredSheetText(buildStructuredAuditorSheet(sheet));
-window.fetch=async (url, options)=>{window.calls.push({url:String(url),method:options?.method??'GET'});if(!String(url).endsWith('/cases/SYNTHETIC/reviewed-keyin'))throw Error('Unexpected request');return new Response(JSON.stringify(review),{headers:{'Content-Type':'application/json'}});};
+window.fetch=async (url, options)=>{window.calls.push({url:String(url),method:options?.method??'GET'});if(String(url).endsWith('/cases/SYN_B/reviewed-keyin'))return new Promise(resolve=>{window.releaseOldHistory=()=>resolve(new Response(JSON.stringify({...review,brokerId:'LATE-B-HISTORY'}),{headers:{'Content-Type':'application/json'}}));});if(String(url).endsWith('/cases/SYN_C/reviewed-keyin'))return new Response(JSON.stringify({...review,brokerId:'CURRENT-C-HISTORY'}),{headers:{'Content-Type':'application/json'}});if(!String(url).endsWith('/cases/SYNTHETIC/reviewed-keyin'))throw Error('Unexpected request');return new Response(JSON.stringify(review),{headers:{'Content-Type':'application/json'}});};
 Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>{window.copies.push(text);}},configurable:true});
-function Harness(){const [current,setCurrent]=useState(false);window.showCurrent=()=>setCurrent(true);const data=createBlankAutoCase();data.case_id='SYNTHETIC';data.policy.company='CURRENT-CARRIER';data.policy.policy_number='';window.currentCase=data;if(!current)data.submission_origin={package_id:'SYNTHETIC-PACKAGE'};return <AuditorWorksheetPanel data={data} records={[]}/>;}
+function Harness(){const [current,setCurrent]=useState(false);const [caseId,setCaseId]=useState('SYNTHETIC');const [role,setRole]=useState(null);window.showAuthorizationRole=value=>setRole(value);window.showCurrent=()=>setCurrent(true);window.showImported=id=>{setCurrent(false);setCaseId(id);};if(role){const data=createBlankPolicyChangeCase();data.case_id='SYN_ROLE';data.policy_change.transaction_types=['CANCELLATION'];data.transaction_authorization={verified:true,authorization_type:'CANCELLATION_REQUEST',document_id:'SYN_ROLE_DOC',source_sha256:'a'.repeat(64),verified_at:'2026-12-01T17:00:00Z',verified_by:role};window.authorCase=data;return <SubmissionPanel data={data} records={[]} saveState="saved" onCaseSaved={()=>{throw Error('Unexpected case write')}} onNavigate={()=>{throw Error('Unexpected navigation')}}/>;}const data=createBlankAutoCase();data.case_id=caseId;data.policy.company='CURRENT-CARRIER';data.policy.policy_number='';window.currentCase=data;if(!current)data.submission_origin={package_id:'SYNTHETIC-PACKAGE'};return <AuditorWorksheetPanel data={data} records={[]}/>;}
 createRoot(document.getElementById('root')).render(<Harness/>);
 `);
   // File-open URL construction is outside this presentation test; fail if exercised.
@@ -87,7 +88,32 @@ createRoot(document.getElementById('root')).render(<Harness/>);
   assert.deepEqual(errors, []);
   assert(requests.every(path => ['/', '/bundle.js', '/favicon.ico'].includes(path)));
   check('render and copy issue no save, preflight or Ready/Keyed transitions');
-  console.log(JSON.stringify({ checks: checks.length, fail: 0, errors, calls }));
+  await page.evaluate(()=>window.showImported('SYN_B'));
+  await page.waitForFunction(()=>typeof window.releaseOldHistory==='function');
+  assert((await page.locator('body').innerText()).includes('Loading imported Auditor worksheet'));
+  assert.equal(await page.getByRole('button',{name:'Copy all',exact:true}).count(),0);
+  await page.evaluate(()=>window.showImported('SYN_C'));
+  await page.getByText(/Broker CURRENT-C-HISTORY confirmed/).waitFor();
+  await page.evaluate(async()=>{window.releaseOldHistory();await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));});
+  assert((await page.locator('body').innerText()).includes('CURRENT-C-HISTORY'));
+  assert(!(await page.locator('body').innerText()).includes('LATE-B-HISTORY'));
+  assert.equal(await page.evaluate(()=>window.currentCase.case_id),'SYN_C');
+  assert.equal(await page.evaluate(()=>window.currentCase.status),'new');
+  assert((await page.evaluate(()=>window.calls)).every(call=>call.method==='GET'));
+  check('case switch hides prior copy controls while loading; late history response cannot become another Case or confirmation');
+  for(const role of ['Local Auditor','Local Broker']){
+    await page.evaluate(role=>window.showAuthorizationRole(role),role);
+    const label=page.getByText(/^Verified: CANCELLATION_REQUEST/);
+    await label.waitFor();assert((await label.innerText()).includes(role));
+    assert(!(await label.innerText()).includes(role==='Local Auditor'?'Local Broker':'Local Auditor'));
+    assert.equal(await page.evaluate(()=>window.authorCase.status),'new');
+  }
+  assert.equal((await page.evaluate(()=>window.calls)).length,3);
+  assert.deepEqual(errors,[]);
+  check('real authorization panel displays both stored role labels without case/status or network writes');
+
+
+  console.log(JSON.stringify({ checks: checks.length, fail: 0, errors, calls: await page.evaluate(()=>window.calls) }));
 } finally {
   await browser?.close();
   if (server.listening) await new Promise(done => server.close(done));
