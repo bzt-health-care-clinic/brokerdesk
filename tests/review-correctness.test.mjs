@@ -54,6 +54,7 @@ async function mixed(type){
 for(const type of ['HAB','CONDO','TENANT'])test(type+' combined Auto MVR uses Auto effective date, survives reopen, rejects 30 days',async()=>{
  const {f,item,auto,confirm,review}=await mixed(type);try{
  confirm('2026-11-21');assert.equal(review().findings.find(r=>r.kind==='mvr').days,29);assert.equal(review().findings.find(r=>r.kind==='mvr').status,'PASS');
+ for(const date of ['2026-12-20','2026-12-21']){confirm(date);const fresh=review().findings.find(r=>r.kind==='mvr');assert.equal(fresh.status,'PASS');assert.equal(fresh.effective_date,'2026-12-20');assert.equal(fresh.actual_date,date);assert.doesNotMatch(fresh.message,/resolve the conflict/);}
  confirm('2026-11-20');const row=review().findings.find(r=>r.kind==='mvr');assert.equal(row.effective_date,'2026-12-20');assert.equal(row.days,30);assert.equal(row.status,'STOP');
  const current=f.repo.getCase(item.case_id),records=f.repo.listDocuments(item.case_id);
  assert(keyInCompletionBlockers(current,records).some(s=>s.includes('MVR AGE / STOP')));

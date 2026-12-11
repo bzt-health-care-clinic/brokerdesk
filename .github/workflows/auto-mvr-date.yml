@@ -1,0 +1,51 @@
+name: BrokerDesk Auto MVR date rules
+on:
+  push:
+    branches:
+      - 'ci/brokerdesk-ocr-mvr-*'
+  pull_request:
+    branches:
+      - ci/brokerdesk-ocr-rc-20261207-ffce3ad3
+      - main
+permissions:
+  contents: read
+concurrency:
+  group: auto-mvr-date-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  auto-mvr:
+    name: Auto MVR age, evidence and Ready-Keyed
+    runs-on: windows-2022
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - name: Scope synthetic storage to the runner user
+        run: |
+          if (-not $env:LOCALAPPDATA) { throw 'Runner user-local storage unavailable' }
+          $taskTemp = Join-Path $env:LOCALAPPDATA ('Temp\BrokerDeskMvrCI-' + $env:GITHUB_RUN_ID + '-' + $env:GITHUB_JOB)
+          New-Item -ItemType Directory -Path $taskTemp -Force | Out-Null
+          "TEMP=$taskTemp" >> $env:GITHUB_ENV
+          "TMP=$taskTemp" >> $env:GITHUB_ENV
+      - name: Install locked application dependencies
+        run: npm ci --include=dev --include=optional --no-audit --no-fund
+      - name: Generate source-authored synthetic fixtures
+        run: node --experimental-transform-types scripts/prepare-test-fixtures.mjs
+      - name: Actual date evidence, Auto and combined policy dates, readiness and HTTP transitions
+        run: |
+          node --experimental-transform-types --disable-warning=ExperimentalWarning --test --test-concurrency=1 --test-timeout=90000 --test-reporter=tap tests/keyin-date-review.test.mjs tests/review-correctness.test.mjs *> "$env:RUNNER_TEMP\auto-mvr-date.tap"
+          $testExit = $LASTEXITCODE
+          Get-Content -LiteralPath "$env:RUNNER_TEMP\auto-mvr-date.tap" -Tail 45
+          if ($testExit -ne 0) { exit $testExit }
+          $log = Get-Content -LiteralPath "$env:RUNNER_TEMP\auto-mvr-date.tap" -Raw
+          foreach ($expected in @('# tests 89', '# pass 89', '# fail 0', '# skipped 0')) {
+            if ($log -notmatch [regex]::Escape($expected)) { throw "Missing complete MVR/date evidence: $expected" }
+          }
