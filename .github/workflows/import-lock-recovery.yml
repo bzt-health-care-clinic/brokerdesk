@@ -126,3 +126,24 @@ jobs:
           if ($testExit -ne 0) { exit $testExit }
           $log = Get-Content "$env:RUNNER_TEMP\auditor-provenance-browser.log" -Raw
           if ($log -notmatch '"checks":6,"fail":0,"errors":\[\]') { throw 'Missing six passing real-component checks or page-error evidence' }
+      - name: Signing ambiguity, current source and manual HTTP regressions (21 tests)
+        timeout-minutes: 3
+        run: |
+          node --experimental-transform-types --disable-warning=ExperimentalWarning --test --test-concurrency=1 --test-timeout=90000 --test-reporter=tap tests/signing-record-reminder.test.mjs tests/signing-record-missing.test.mjs tests/signing-count-gap.test.mjs tests/signing-manual-review.test.mjs tests/signing-manual-http-gap.test.mjs *> "$env:RUNNER_TEMP\signing-gap-node.tap"
+          $testExit = $LASTEXITCODE
+          Get-Content "$env:RUNNER_TEMP\signing-gap-node.tap" -Tail 25
+          if ($testExit -ne 0) { exit $testExit }
+          $tap = Get-Content "$env:RUNNER_TEMP\signing-gap-node.tap" -Raw
+          foreach ($expected in @('# tests 21', '# pass 21', '# fail 0', '# skipped 0')) {
+            if ($tap -notmatch ('(?m)^' + [regex]::Escape($expected) + '\r?$')) { throw 'Signing gap coverage/count mismatch; no skip accepted' }
+          }
+      - name: Actual signing reminder component checks (four checks, headless Chrome)
+        timeout-minutes: 2
+        run: |
+          $browserModule = Join-Path $PWD 'node_modules/playwright/index.mjs'
+          node --experimental-transform-types --disable-warning=ExperimentalWarning tests/signing-count-gap.browser.mjs $browserModule *> "$env:RUNNER_TEMP\signing-gap-browser.log"
+          $testExit = $LASTEXITCODE
+          Get-Content "$env:RUNNER_TEMP\signing-gap-browser.log" -Tail 20
+          if ($testExit -ne 0) { exit $testExit }
+          $log = Get-Content "$env:RUNNER_TEMP\signing-gap-browser.log" -Raw
+          if ($log -notmatch 'SIGNING_GAP_UI.*"checks":4,"fail":0,"errors":\[\]') { throw 'Missing four signing component checks or page-error evidence' }
