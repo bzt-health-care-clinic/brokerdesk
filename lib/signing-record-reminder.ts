@@ -1,4 +1,13 @@
 import type {UploadedDocumentRecord} from './extraction-types';
+
+// Compare displayed values only. A second, different value has no reliable precedence.
+function signerFields(block:string){
+ const code=block.match(/^(\S+)(?=\s+Signer Name:)/)?.[1];
+ const types=new Set([...block.matchAll(/Sign Type:\s*(.*?)(?=Text Signature|Sign Type:|$)/gim)].map(m=>m[1].trim()));
+ const times=new Set([...block.matchAll(/Signed At:\s*(.*?)(?=Sign Expired:|Signed At:|$)/gim)].map(m=>m[1].trim().replace(/[ \t\u00a0]+/g,' ')));
+ const [type]=types,[at]=times;
+ return {code,type,at,conflict:types.size>1||times.size>1,signature:types.has('Signature')};
+}
 /** Advisory counts from current cached embedded saved-PDF pages only. Never an attestation/date parser. */
 export function signingRecordReminder(record:UploadedDocumentRecord):{status:'OBSERVED'|'MANUAL';count?:number;pages:number[];reason:string}{
  const manual=(reason:string)=>({status:'MANUAL' as const,pages:[],reason});
@@ -14,21 +23,21 @@ export function signingRecordReminder(record:UploadedDocumentRecord):{status:'OB
  const found=new Map<string,string>();const locations=new Set<number>();
  for(let index=0;index<texts.length;index++){
   const blocks=texts[index].split(/Signer Code:\s*/).slice(1);
-  for(const block of blocks){const code=block.match(/^(\S+)(?=\s+Signer Name:)/)?.[1];const type=block.match(/Sign Type:\s*([^\n]*?)(?:Text Signature|$)/im)?.[1]?.trim();
-   if(type==='Initial')continue;
+  for(const block of blocks){
+   const {code,type,at,conflict,signature}=signerFields(block);
+   if(type==='Initial'&&!signature)continue;
+   if(conflict)return manual('Conflicting fields within a signing record; inspect the original manually.');
    if(type!=='Signature'||!code)return manual('Unclear signer event or sign type.');
-   const at=block.match(/Signed At:\s*([^\n]*?)(?:Sign Expired:|$)/im)?.[1]?.trim();
    if(!at||!/\d.*\d{1,2}:\d{2}/.test(at))return manual('Actual signing time not shown; manual inspection required.');
    if(found.has(code)&&found.get(code)!==at)return manual('Conflicting signing records for one party code.');
    found.set(code,at);locations.add(pages[index].page);
   }
  }
- // A complete new/conflicting signer-like block inside a history region has no
- // reliable event boundary. Do not silently turn its removal into a complete count.
+ // Retain ordinary views and initials as non-events. Only an exact duplicate
+ // can safely be ignored when a signer-shaped Signature appears in history.
  for(const history of hiddenHistory)for(const block of history.split(/Signer Code:\s*/).slice(1)){
-  const code=block.match(/^(\S+)(?=\s+Signer Name:)/)?.[1],type=block.match(/Sign Type:\s*([^\n]*?)(?:Text Signature|$)/im)?.[1]?.trim();
-  const at=block.match(/Signed At:\s*([^\n]*?)(?:Sign Expired:|$)/im)?.[1]?.trim();
-  if(code&&type==='Signature'&&at&&/\d.*\d{1,2}:\d{2}/.test(at)&&(!found.has(code)||found.get(code)!==at))
+  const {code,at,conflict,signature}=signerFields(block);
+  if(code&&signature&&(conflict||!at||found.get(code)!==at))
    return manual('Signing record boundary is unclear inside View History; inspect this file manually.');
  }
  return {status:'OBSERVED',count:found.size,pages:[...locations],reason:'Record count only; no name/identity match, signature authenticity or date verification.'};

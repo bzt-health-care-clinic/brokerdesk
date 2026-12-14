@@ -30,7 +30,7 @@ assert.doesNotMatch(preflightOutput, /secret=example/);
 assert.equal(safeDiagnostic('password=hunter2'), 'password=[REDACTED]');
 
 const workflow = await readFile(new URL('../../.github/workflows/browser-acceptance-readiness.yml', import.meta.url), 'utf8');
-const allowlist = workflow.split('          path: |\n')[1].split(/\n\s*-/)[0];
+const allowlist = workflow.split(/          path: \|\r?\n/)[1].split(/\n\s*-/)[0];
 for (const path of [
   'run-*/results.json', 'run-*/backend.log', 'run-*/frontend.log', 'run-*/smoke.png', 'run-*/smoke-trace.zip',
   'suite-*/artifacts/results.json', 'suite-*/artifacts/browser-test-report.md', 'suite-*/artifacts/report.html',

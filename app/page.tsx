@@ -15,7 +15,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
 import { IngestionPanel } from "@/components/ingestion-panel";
 import { PreviouslyKeyedNotice } from "@/components/previously-keyed-notice";
-import { SubmissionPanel } from "@/components/submission-panel";
+import { ChangeAuthorizationPanel, SubmissionPanel } from "@/components/submission-panel";
 import { BrokerIntakePanel } from "@/components/broker-intake-panel";
 import { AuditorWorksheetPanel } from "@/components/auditor-worksheet-panel";
 import { UploadedDocumentRecord } from "@/lib/extraction-types";
@@ -33,7 +33,7 @@ import { getCanonicalInstitution, InstitutionRole } from "@/lib/institution-dire
 import { carrierRuleFor } from "@/lib/carrier-rules";
 import { evaluateGroupDiscount, runPhase3Rules } from "@/lib/phase3-rules";
 import { CaseSummary, localRepositories, StorageStats } from "@/lib/local-repositories";
-import { validationHasStarted } from "@/lib/validation-workflow";
+import { beforeValidationStatus, validationHasStarted } from "@/lib/validation-workflow";
 import { openDocumentPicker } from "@/lib/file-picker";
 import { keyInCompletionBlockers, completionActionLabel, markCaseComplete, markCaseIncomplete } from "@/lib/case-completion";
 import { applySignedEvidenceWithdrawn, applySignedUnverified, applySignedVerified, isLegacyChecklistSignedId, isSignedEvidenceStillValid } from "@/lib/signed-verification";
@@ -102,6 +102,7 @@ export default function Home() {
   const loadingCaseRef = useRef(false);
   const caseOpenSequence = useRef(0);
   const activeCaseRef = useRef<string | null>(null);
+  const savedAuthorizationRef = useRef<InsuranceCase | null>(null);
   const skipNextAutosaveRef = useRef(false);
   const creatingCaseRef = useRef(false);
   const previousStatusRef = useRef(caseData.status);
@@ -133,7 +134,7 @@ export default function Home() {
   const keyInDates = useMemo(()=>reviewKeyInDates(caseData,ingestedDocuments),[caseData,ingestedDocuments]);
   const baseStatus = deriveStatus(caseData, alerts, keyInDates);
   const completionBlockers = useMemo(()=>keyInCompletionBlockers(caseData,ingestedDocuments),[caseData,ingestedDocuments]);
-  const status = caseData.status === "keyed" || caseData.status === "incomplete" ? caseData.status : !validationStarted ? "new" : caseData.group_discount?.selected && groupReview.validation.status !== "VALIDATED" ? (groupReview.validation.status === "MISSING_DOCUMENTS" ? "missing_documents" : "needs_confirmation") : baseStatus === "ready_to_key_in" && completionBlockers.length ? "needs_confirmation" : baseStatus;
+  const status = caseData.status === "keyed" || caseData.status === "incomplete" ? caseData.status : !validationStarted ? beforeValidationStatus(caseData) : caseData.group_discount?.selected && groupReview.validation.status !== "VALIDATED" ? (groupReview.validation.status === "MISSING_DOCUMENTS" ? "missing_documents" : "needs_confirmation") : baseStatus === "ready_to_key_in" && completionBlockers.length ? "needs_confirmation" : baseStatus;
   const manualDecisionCandidates = caseData.field_sources.filter((entry) => !entry.comparisonRiskAddress && entry.values.length > 0);
   const activeManualEvidenceField = manualDecisionCandidates.some((entry) => entry.field === manualEvidenceField)
     ? manualEvidenceField : manualDecisionCandidates[0]?.field ?? "";
@@ -240,7 +241,7 @@ export default function Home() {
 
   useEffect(() => { void (async () => { const sequence = ++caseOpenSequence.current; try { loadingCaseRef.current = true; const snapshot = await localRepositories.bootstrap.load(window.localStorage.getItem("brokerdesk.lastCaseId")); if (sequence !== caseOpenSequence.current) return; setSavedCases(snapshot.cases); if (snapshot.selected) await applyLoadedCase(snapshot.selected, snapshot.documents, snapshot.notes, sequence); else { readyRef.current = false; setSelectedCaseId(null); setSaveState("saved"); } } catch { if (sequence === caseOpenSequence.current) setSaveState("failed"); } finally { if (sequence === caseOpenSequence.current) loadingCaseRef.current = false; } })(); }, []);
 
-  useEffect(() => { if (!selectedCaseId || !readyRef.current) return; if (skipNextAutosaveRef.current) { skipNextAutosaveRef.current = false; return; } if (loadingCaseRef.current) return; setSaveState("saving"); const timer = window.setTimeout(async () => { try { const persisted = { ...caseData, status }; if(activeCaseRef.current!==persisted.case_id)return; await localRepositories.cases.save(persisted); if (previousStatusRef.current !== status && status === "ready_to_key_in") await localRepositories.cases.recordAction(caseData.case_id, "MARK_READY"); if(activeCaseRef.current!==persisted.case_id)return; previousStatusRef.current = status; await refreshCaseList(); setSaveState("saved"); } catch { setSaveState("failed"); } }, 700); return () => window.clearTimeout(timer); }, [caseData, status, selectedCaseId]);
+  useEffect(() => { if (!selectedCaseId || !readyRef.current) return; if (caseData === savedAuthorizationRef.current) { savedAuthorizationRef.current=null; return; } if (skipNextAutosaveRef.current) { skipNextAutosaveRef.current = false; return; } if (loadingCaseRef.current) return; setSaveState("saving"); const timer = window.setTimeout(async () => { try { const persisted = { ...caseData, status }; if(activeCaseRef.current!==persisted.case_id)return; await localRepositories.cases.save(persisted); if (previousStatusRef.current !== status && status === "ready_to_key_in") await localRepositories.cases.recordAction(caseData.case_id, "MARK_READY"); if(activeCaseRef.current!==persisted.case_id)return; previousStatusRef.current = status; await refreshCaseList(); setSaveState("saved"); } catch { setSaveState("failed"); } }, 700); return () => window.clearTimeout(timer); }, [caseData, status, selectedCaseId]);
 
   function editNote(text:string) {
     if(loadingCaseRef.current||activeCaseRef.current!==caseData.case_id)return;
@@ -598,6 +599,18 @@ export default function Home() {
               else if (field.includes("payment")) setActiveTab("payment");
               else setActiveTab("overview");
             }} />}
+          {!brokerMode && isPolicyChange(caseData) && <ChangeAuthorizationPanel auditor
+            data={caseData} records={ingestedDocuments} saveState={saveState}
+            onCaseSaved={item=>{
+              if(activeCaseRef.current!==item.case_id)return;
+              // The server already persisted this confirmation. Do not submit a derived status.
+              setCaseData(current=>{
+                if(current.case_id!==item.case_id)return current;
+                const next={...current,transaction_authorization:item.transaction_authorization};
+                if(current===caseData)savedAuthorizationRef.current=next;
+                return next;
+              });
+            }}/>}
           {!brokerMode && <PreviouslyKeyedNotice status={caseData.status} blockers={completionBlockers} />}
           {!brokerMode&&<><div className="panel-heading"><div><p className="eyebrow">Rule engine</p><h1>QA review</h1></div><div className="alert-total" aria-label={`${activeAlerts.length} active review items`}>{activeAlerts.length}</div></div>
           {!validationStarted ? <div className="validation-not-started"><ShieldCheck /><strong>Validation not started</strong><p>Upload documents or start key-in to begin validation.</p></div> : <><ReviewGroup title="Critical issues" count={critical.length} tone="critical">{critical.length ? critical.map((item, index) => <AlertCard key={`${item.id}-${index}`} alert={item} data={caseData} onResolve={resolveAlert} onOverride={overrideAlert} />) : <EmptyReview label="No critical issues" />}</ReviewGroup><ReviewGroup title="Missing / confirm" count={confirm.length} tone="confirm">{confirm.length ? confirm.map((item, index) => <AlertCard key={`${item.id}-${index}`} alert={item} data={caseData} onResolve={resolveAlert} onOverride={overrideAlert} />) : <EmptyReview label="Nothing awaiting confirmation" />}</ReviewGroup></>}

@@ -24,7 +24,7 @@ try {
 import React, {useState} from 'react';
 import {createRoot} from 'react-dom/client';
 import {AuditorWorksheetPanel} from ${JSON.stringify(resolve('components/auditor-worksheet-panel.tsx'))};
-import {SubmissionPanel} from ${JSON.stringify(resolve('components/submission-panel.tsx'))};
+import {SubmissionPanel,ChangeAuthorizationPanel} from ${JSON.stringify(resolve('components/submission-panel.tsx'))};
 import {createBlankPolicyChangeCase,createBlankAutoCase} from ${JSON.stringify(resolve('lib/case-factories.ts'))};
 import {buildStructuredAuditorSheet, structuredSheetText} from ${JSON.stringify(resolve('lib/auditor-structured-sheet.mjs'))};
 const sheet={sourceCaseId:'SYNTHETIC',sourceReviewHash:'synthetic-hash',brokerReview:'BROKER_CONFIRMED',sections:[{id:'policy',title:'Policy',rows:[{id:'policy.company',label:'Insurance company',value:'HISTORICAL-CARRIER',originalValue:'HISTORICAL-CARRIER',source:'Broker confirmed entry',evidencePresent:false},{id:'policy.number',label:'Policy #',value:'SYNTHETIC-POLICY',originalValue:'SYNTHETIC-POLICY',source:'Broker confirmed entry',evidencePresent:false}]}]};
@@ -32,7 +32,14 @@ const review={packageId:'SYNTHETIC-PACKAGE',brokerId:'SYNTHETIC-BROKER',finalize
 window.calls=[];window.copies=[];window.expectedCopy=structuredSheetText(buildStructuredAuditorSheet(sheet));
 window.fetch=async (url, options)=>{window.calls.push({url:String(url),method:options?.method??'GET'});if(String(url).endsWith('/cases/SYN_B/reviewed-keyin'))return new Promise(resolve=>{window.releaseOldHistory=()=>resolve(new Response(JSON.stringify({...review,brokerId:'LATE-B-HISTORY'}),{headers:{'Content-Type':'application/json'}}));});if(String(url).endsWith('/cases/SYN_C/reviewed-keyin'))return new Response(JSON.stringify({...review,brokerId:'CURRENT-C-HISTORY'}),{headers:{'Content-Type':'application/json'}});if(!String(url).endsWith('/cases/SYNTHETIC/reviewed-keyin'))throw Error('Unexpected request');return new Response(JSON.stringify(review),{headers:{'Content-Type':'application/json'}});};
 Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>{window.copies.push(text);}},configurable:true});
-function Harness(){const [current,setCurrent]=useState(false);const [caseId,setCaseId]=useState('SYNTHETIC');const [role,setRole]=useState(null);window.showAuthorizationRole=value=>setRole(value);window.showCurrent=()=>setCurrent(true);window.showImported=id=>{setCurrent(false);setCaseId(id);};if(role){const data=createBlankPolicyChangeCase();data.case_id='SYN_ROLE';data.policy_change.transaction_types=['CANCELLATION'];data.transaction_authorization={verified:true,authorization_type:'CANCELLATION_REQUEST',document_id:'SYN_ROLE_DOC',source_sha256:'a'.repeat(64),verified_at:'2026-12-01T17:00:00Z',verified_by:role};window.authorCase=data;return <SubmissionPanel data={data} records={[]} saveState="saved" onCaseSaved={()=>{throw Error('Unexpected case write')}} onNavigate={()=>{throw Error('Unexpected navigation')}}/>;}const data=createBlankAutoCase();data.case_id=caseId;data.policy.company='CURRENT-CARRIER';data.policy.policy_number='';window.currentCase=data;if(!current)data.submission_origin={package_id:'SYNTHETIC-PACKAGE'};return <AuditorWorksheetPanel data={data} records={[]}/>;}
+function AuditorForm({id}){
+ const data=createBlankPolicyChangeCase();
+ data.insured.name='SYNTHETIC PERSON';data.policy_change.transaction_types=['CANCELLATION'];
+ data.transaction_authorization={verified:true,verified_by:'Local Broker',document_id:'A'};
+ const records=[{id,fileName:'same.pdf',sourceHash:'a'.repeat(64),currentSourceHash:'a'.repeat(64),logicalDocuments:[{id:id+'-1',documentType:'CANCELLATION_REQUEST',presenceStatus:'FOUND',startPage:1,endPage:1}]}];
+ return <ChangeAuthorizationPanel auditor data={data} records={records} saveState="saved" onCaseSaved={()=>{throw Error('Unexpected write')}}/>;
+}
+function Harness(){const [attachment,setAttachment]=useState(null);window.changeFile=setAttachment;const [current,setCurrent]=useState(false);const [caseId,setCaseId]=useState('SYNTHETIC');const [role,setRole]=useState(null);window.showAuthorizationRole=value=>setRole(value);window.showCurrent=()=>setCurrent(true);window.showImported=id=>{setCurrent(false);setCaseId(id);};if(attachment)return <AuditorForm id={attachment}/>;if(role){const data=createBlankPolicyChangeCase();data.case_id='SYN_ROLE';data.policy_change.transaction_types=['CANCELLATION'];data.transaction_authorization={verified:true,authorization_type:'CANCELLATION_REQUEST',document_id:'SYN_ROLE_DOC',source_sha256:'a'.repeat(64),verified_at:'2026-12-01T17:00:00Z',verified_by:role};window.authorCase=data;return <SubmissionPanel data={data} records={[]} saveState="saved" onCaseSaved={()=>{throw Error('Unexpected case write')}} onNavigate={()=>{throw Error('Unexpected navigation')}}/>;}const data=createBlankAutoCase();data.case_id=caseId;data.policy.company='CURRENT-CARRIER';data.policy.policy_number='';window.currentCase=data;if(!current)data.submission_origin={package_id:'SYNTHETIC-PACKAGE'};return <AuditorWorksheetPanel data={data} records={[]}/>;}
 createRoot(document.getElementById('root')).render(<Harness/>);
 `);
   // File-open URL construction is outside this presentation test; fail if exercised.
@@ -107,6 +114,19 @@ createRoot(document.getElementById('root')).render(<Harness/>);
     await label.waitFor();assert((await label.innerText()).includes(role));
     assert(!(await label.innerText()).includes(role==='Local Auditor'?'Local Broker':'Local Auditor'));
     assert.equal(await page.evaluate(()=>window.authorCase.status),'new');
+  }
+  assert.equal((await page.evaluate(()=>window.calls)).length,3);
+  assert.deepEqual(errors,[]);
+  await page.evaluate(()=>window.changeFile('A'));
+  await page.getByText(/Previous record: Local Broker/).waitFor();
+  assert.equal(await page.getByText(/^Verified:/).count(),0);
+  const number=page.getByLabel('Signature page for SYNTHETIC PERSON');
+  const checkbox=page.getByRole('checkbox',{name:/I visually verified SYNTHETIC PERSON/});
+  await number.fill('1');await checkbox.check();
+  for(const id of ['B','A']){
+    await page.evaluate(id=>window.changeFile(id),id);
+    await page.locator('a[href$="/documents/'+id+'/file"]').waitFor();
+    assert.equal(await number.inputValue(),'');assert(!await checkbox.isChecked());
   }
   assert.equal((await page.evaluate(()=>window.calls)).length,3);
   assert.deepEqual(errors,[]);

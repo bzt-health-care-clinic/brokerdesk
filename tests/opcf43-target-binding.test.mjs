@@ -200,3 +200,27 @@ test('USED addition recognizes the same ordinary OPCF43 label formats as existin
  const f=fixture(t,true);let item=current(f);item.coverage.endorsements=[];item.vehicles[0].purchase_condition='Used';
  for(const endorsement of ['OPCF 43','opcf43','OPCF-43','OPCF\u201143','43']){item.policy_change.endorsement_changes=[{endorsement,action:'ADD',new_status:'REQUESTED',vehicle:'SYNTHETICVIN00001'}];f.repo.upsertCase({case:item});assert.equal(opcf43UsedVehicleStops(current(f)).length,1,endorsement);}
 });
+
+test('historical Keyed survives transfer but the imported case still has the current USED hold',async t=>{
+ const {syntheticOpcf43Auto}=await import('./helpers/opcf43-bos.mjs');
+ const {SubmissionPilotService}=await import('../local-server/submission-service.mjs');
+ const f=syntheticOpcf43Auto({condition:'New'});t.after(()=>f.close());
+ const read=()=>f.repo.getCase(f.id);
+ f.repo.upsertCase({case:{...read(),status:'keyed'}});
+ const historical=read();
+ f.repo.upsertCase({case:{...historical,vehicles:historical.vehicles.map(v=>({...v,purchase_condition:'Used'}))}});
+ assert.equal(read().status,'keyed');
+ assert.equal(opcf43UsedVehicleStops(read()).length,1);
+ const pilot=new SubmissionPilotService(f.db,f.paths,f.repo,{reviewedV04:false});
+ const sent=pilot.exportCase(f.id,{id:'PILOT-BROKER-1',name:'Synthetic Broker'});
+ const result=pilot.importArchive(sent.archive,sent.filename);
+ assert.equal(result.imported,true);assert.notEqual(result.case_id,f.id);
+ const imported=f.repo.getCase(result.case_id);
+ assert.equal(imported.status,'in_review');
+ assert.equal(opcf43UsedVehicleStops(imported).length,1);
+ for(const status of ['ready_to_key_in','keyed']){
+  assert.throws(()=>f.repo.upsertCase({case:{...imported,status}}),/ERROR \/ STOP.*USED/);
+ }
+ assert.equal(f.repo.getCase(result.case_id).status,'in_review');
+ assert.equal(read().status,'keyed');
+});
