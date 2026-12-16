@@ -46,6 +46,11 @@ export async function pilotCompareInsuredNames(id:string,request:{
     method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(request)}));
   return response.json();
 }
+type LocalReviewBinding = Pick<ChangeAuthorization,"document_id"|"logical_document_id"|"source_sha256"|"verified_at">;
+export async function localChangeReview(id: string): Promise<LocalReviewBinding | null> {
+  const response = await checked(await fetch(API+"/cases/"+encodeURIComponent(id)+"/change-authorization", {cache:"no-store"}));
+  return (await response.json() as {local: LocalReviewBinding | null}).local;
+}
 export async function pilotAuthorize(id: string,
   request: {verified: boolean; documentId?: string; logicalDocumentId?: string; signers?: Array<{
     name:string;documentId:string;logicalDocumentId?:string;signaturePage:number;verified:boolean;

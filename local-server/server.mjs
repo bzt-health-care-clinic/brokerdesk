@@ -152,6 +152,19 @@ export const server = http.createServer(async (request, response) => {
     if (reviewWarningFacts && request.method === "POST") return sendJson(response,request,200,
       repositories.saveIntakeWarningFacts(reviewWarningFacts[1],await readJson(request)));
     const authorizeChange = url.pathname.match(/^\/cases\/([A-Za-z0-9_-]+)\/change-authorization$/);
+    // Imported labels alone cannot establish a confirmation on this workstation.
+    if (authorizeChange && request.method === "GET" && !brokerOnly) {
+      const item = repositories.getCase(authorizeChange[1]);
+      if (!item) return sendJson(response, request, 404, { error: "Case not found" });
+      const auth = item.transaction_authorization;
+      const local = auth?.verified_by === "Local Auditor" && repositories.transactionAuthorizationStillValid(item)
+        && db.prepare("SELECT 1 FROM audit_events WHERE case_id=? AND document_id=? AND action='TRANSACTION_AUTH_VERIFIED' AND json_extract(details_json,'$.actor')='Local Auditor' LIMIT 1").get(item.case_id, auth.document_id);
+      return sendJson(response, request, 200, { local: local ? {
+        document_id: auth.document_id, logical_document_id: auth.logical_document_id,
+        source_sha256: auth.source_sha256, verified_at: auth.verified_at
+      } : null });
+
+    }
     if (authorizeChange && request.method === "POST")
       return sendJson(response, request, 200, repositories.saveTransactionAuthorization(authorizeChange[1], await readJson(request), brokerOnly ? "Local Broker" : "Local Auditor"));
     if (request.method === "POST" && url.pathname === "/submissions/import") {

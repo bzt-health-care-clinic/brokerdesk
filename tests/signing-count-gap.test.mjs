@@ -27,3 +27,30 @@ test('real saved-PDF text entry preserves physical page and ambiguous original t
   assert.equal(JSON.stringify([repo.getCase(item.case_id),repo.getDocument(input.id),db.prepare('SELECT count(*) AS n FROM audit_events').get().n]),before);assert.deepEqual(readFileSync(repo.documentPath(input.id).path),bytes);assert.equal(repo.getCase(item.case_id).signed,false);
  }finally{db.close();assert.equal(dirname(root),realpathSync(tmpdir()));assert(basename(root).startsWith('bd-signing-saved-'));rmSync(root,{recursive:true,force:true});}
 });
+
+test('conflicting fields inside one signer block require manual review, even for a history duplicate',()=>{
+ for(const ambiguous of [false,true]){
+  for(const extra of ['Signed At: 2026-11-29 10:00','Sign Type: Initial']){
+   const record=signingGapRecord({ambiguous,secondCode:'P1'});
+   const page=record.packagePages[0],pos=page.text.lastIndexOf('Sign Status');
+   page.text=page.text.slice(0,pos)+extra+'\n'+page.text.slice(pos);
+   const result=signingRecordReminder(record);
+   assert.equal(result.status,'MANUAL');assert.equal(result.count,undefined);
+  }
+ }
+});
+test('a distinct Signature block with no signing time cannot be discarded as ordinary view history',()=>{
+ const record=signingGapRecord({ambiguous:true,secondAt:''});
+ const result=signingRecordReminder(record);
+ assert.equal(result.status,'MANUAL');assert.equal(result.count,undefined);
+});
+test('identical repeated Signed At labels remain a single observed event',()=>{
+ const record=signingGapRecord({secondCode:'P1'}),page=record.packagePages[0];
+ page.text=page.text.replace('Sign Status','Sign Status\nSigned At: 2026-11-30 12:30');
+ assert.equal(signingRecordReminder(record).count,1);
+ for(const ambiguous of [false,true]){
+  const duplicate=signingGapRecord({ambiguous,secondCode:'P1',secondAt:'2026-11-30   12:30'});
+  assert.equal(signingRecordReminder(duplicate).count,1);
+  assert.equal(signingRecordReminder(signingGapRecord({ambiguous,secondCode:'P1',secondAt:'2026-11-30 12:31'})).status,'MANUAL');
+ }
+});

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { IntakeSupportPanel } from "@/components/intake-support-panel";
 import { NewAppsExportPanel } from "@/components/newapps-export-panel";
@@ -9,7 +9,7 @@ import type { UploadedDocumentRecord } from "@/lib/extraction-types";
 import type { IntakeResult } from "@/lib/intake-profile";
 import { primaryTransactionType } from "@/lib/intake-profile";
 import { isPolicyChange } from "@/lib/policy-change";
-import { pilotAuthorize, pilotCompareInsuredNames, pilotDownload, pilotPreflight } from "@/lib/pilot-client";
+import { localChangeReview, pilotAuthorize, pilotCompareInsuredNames, pilotDownload, pilotPreflight } from "@/lib/pilot-client";
 import { appendSuggestedPolicyholder, parsedPolicyholderSuggestions } from "@/lib/intake-name-suggestions";
 import { KeyInTransferNotice } from "@/components/keyin-transfer-notice";
 import { signedApplicationChoices } from "@/lib/signed-application-choice"; // STEP5B04_SIGNED_APPLICATION
@@ -27,35 +27,15 @@ export function SubmissionPanel({data,records,saveState,onCaseSaved,onNavigate}:
   const [preflight,setPreflight] = useState<IntakeResult|null>(null);
   const [message,setMessage] = useState("");
   const [busy,setBusy] = useState(false);
-  const [evidenceChoice,setEvidenceChoice] = useState("");
+
   const [applicationChoice,setApplicationChoice] = useState("");
   const [quoteChoice,setQuoteChoice] = useState("");
   const [applicationNames,setApplicationNames] = useState("");
   const [quoteNames,setQuoteNames] = useState("");
-  const [signerEvidence,setSignerEvidence] = useState<Record<string,string>>({});
-  const [signaturePages,setSignaturePages] = useState<Record<string,string>>({});
-  const [signerConfirmed,setSignerConfirmed] = useState<Record<string,boolean>>({});
+
   useEffect(() => {setPreflight(null);setMessage("");},[data,records]);
   const change = isPolicyChange(data);
-  const transaction = primaryTransactionType(data);
-  const options=useMemo(() => {
-    const accepted = transaction === "CANCELLATION" ? ["CANCELLATION_REQUEST"] :
-      transaction === "NAME_CHANGE" ? ["POLICY_CHANGE","OPCF_FORM"] :
-      transaction === "PAYMENT_CHANGE" ? ["PAYMENT_AUTHORIZATION","POLICY_CHANGE"] :
-      ["POLICY_CHANGE","OPCF_FORM"];
-    return records.filter(r => !r.staleExtraction && r.sourceHash &&
-      (!r.currentSourceHash || r.currentSourceHash === r.sourceHash)).flatMap(r =>
-      (r.logicalDocuments === undefined ?
-        [{id:undefined,documentType:r.documentType,presenceStatus:"FOUND" as const,
-          startPage:undefined as number|undefined,endPage:undefined as number|undefined}] :
-        r.logicalDocuments).filter(section=>section.presenceStatus==="FOUND" && accepted.includes(section.documentType))
-        .filter(section => !(r.withdrawnSectionRanges??[]).some(w =>
-          (section.startPage??1)<=w.endPage && (section.endPage??section.startPage??1)>=w.startPage))
-        .map(s=>({id:`${r.id}::${s.id??""}`,
-          documentId:r.id,logicalId:s.id,
-          label:`${r.fileName} — ${s.documentType}${s.startPage?` p.${s.startPage}–${s.endPage??s.startPage}`:""}`}))
-    );
-  },[records,transaction]);
+
   const newBusinessOptions=useMemo(()=>{
     const accepted=data.case_type==="new_auto"?["AUTO_APPLICATION","AUTO_QUOTE"]:["HAB_APPLICATION","HAB_QUOTE"];
     return records.filter(r=>r.sourceHash&&!r.staleExtraction&&
@@ -80,8 +60,7 @@ export function SubmissionPanel({data,records,saveState,onCaseSaved,onNavigate}:
     parsedPolicyholderSuggestions(records,chosenQuote?.documentId,
       chosenQuote?.logicalId,chosenQuote?.type),
     [records,chosenQuote?.documentId,chosenQuote?.logicalId,chosenQuote?.type]);
-  const policyholders=[data.insured.name,...(data.insured.co_insured??[]).map(person=>person.name)].filter(Boolean);
-  const mustConfirmSigners=change&&(policyholders.length>1||transaction==="CANCELLATION");
+
   const parseNames=(text:string)=>text.split(/\r?\n/).map(value=>value.trim()).filter(Boolean);
   async function confirmNames(verified:boolean){
     const application=chosenApplication;
@@ -113,25 +92,7 @@ export function SubmissionPanel({data,records,saveState,onCaseSaved,onNavigate}:
     } catch(e){setMessage(e instanceof Error?e.message:"Could not generate submission package.");setPreflight(null);}
     finally{setBusy(false);}
   }
-  async function confirmAuthorization(verified:boolean) {
-    const selected=options.find(o=>o.id===evidenceChoice)??options[0];
-    if(verified&&!selected){setMessage("Upload and classify an authorized, signed change form first.");return;}
-    if(verified&&!window.confirm("Have you opened the source and visually verified the client's authorization for this exact policy change?"))
-      return;
-    const signers=verified&&mustConfirmSigners?policyholders.map(name=>{
-      const selectedSigner=options.find(o=>o.id===signerEvidence[name])??selected;
-      return {name,documentId:selectedSigner?.documentId??"",logicalDocumentId:selectedSigner?.logicalId,
-        signaturePage:Number(signaturePages[name]),verified:signerConfirmed[name]===true};
-    }):undefined;
-    if(verified&&mustConfirmSigners&&(!signers?.length||signers.some(s=>!s.verified||!Number.isInteger(s.signaturePage)||s.signaturePage<1))){
-      setMessage("Confirm each policyholder's actual signature and enter the exact document page for each signer.");return;
-    }
-    setBusy(true);
-    try { const next=await pilotAuthorize(data.case_id,{verified,documentId:selected?.documentId,logicalDocumentId:selected?.logicalId,signers});
-      onCaseSaved(next);setMessage(verified?"Change authorization recorded with the original evidence hash.":"Change authorization revoked.");
-    } catch(e){setMessage(e instanceof Error?e.message:"Could not verify change authorization.");}
-    finally{setBusy(false);}
-  }
+
   return <section className="pilot-submission-panel" aria-label="Broker submission preflight">
     <NewAppsExportPanel key={data.case_id} data={data} records={records} saveState={saveState}/>
     <div className="pilot-section-header">
@@ -179,40 +140,7 @@ export function SubmissionPanel({data,records,saveState,onCaseSaved,onNavigate}:
           <Button variant="outline" size="sm" disabled={busy||!data.signed||!verifiedApplicationDocs.length||!quoteDocs.length}
             onClick={()=>void confirmNames(true)}>Record manual name comparison</Button></>}
     </div>}
-    {change && <div className="pilot-auth-control">
-      <p><strong>Policy Change authorization</strong> (separate from a New Business Signed Application)</p>
-      {data.transaction_authorization?.verified ?
-        <><p>Verified: {data.transaction_authorization.authorization_type} · {data.transaction_authorization.verified_by}</p>
-          <Button variant="outline" size="sm" disabled={busy} onClick={()=>void confirmAuthorization(false)}>Revoke verification</Button></> :
-        <><label>Signed change document
-          <select aria-label="Signed policy change authorization" value={evidenceChoice||options[0]?.id||""}
-            onChange={e=>setEvidenceChoice(e.target.value)}>
-            {options.length===0&&<option value="">No eligible authorization found</option>}
-            {options.map(o=><option key={o.id} value={o.id}>{o.label}</option>)}
-          </select></label>
-          {options.length>0&&<a target="_blank" rel="noreferrer" href={
-            (process.env.NEXT_PUBLIC_BROKERDESK_LOCAL_API_URL??"http://127.0.0.1:47831")+
-              "/documents/"+encodeURIComponent((options.find(o=>o.id===evidenceChoice)??options[0]).documentId)+"/file"
-          }>Open source before confirming</a>}
-          {mustConfirmSigners&&<div className="pilot-signer-evidence">
-            <p>Each distinct policyholder must sign. Open the original source and manually verify the actual signature on the indicated page.</p>
-            {policyholders.map(name=><div key={name}>
-              <strong>{name}</strong>
-              <label>Signed document section
-                <select aria-label={"Signature evidence for "+name} value={signerEvidence[name]||evidenceChoice||options[0]?.id||""}
-                  onChange={e=>setSignerEvidence(previous=>({...previous,[name]:e.target.value}))}>
-                  {options.map(o=><option key={o.id} value={o.id}>{o.label}</option>)}
-                </select>
-              </label>
-              <label>Signature page <input aria-label={"Signature page for "+name} type="number" min="1"
-                value={signaturePages[name]??""} onChange={e=>setSignaturePages(previous=>({...previous,[name]:e.target.value}))}/></label>
-              <label><input type="checkbox" checked={signerConfirmed[name]===true}
-                onChange={e=>setSignerConfirmed(previous=>({...previous,[name]:e.target.checked}))}/>
-                I visually verified {name}'s distinct signature on that page.</label>
-            </div>)}
-          </div>}
-          <Button variant="outline" size="sm" disabled={busy||!options.length} onClick={()=>void confirmAuthorization(true)}>Verify authorization</Button></>}
-    </div>}
+    {change && <ChangeAuthorizationPanel brokerBusy={busy} setBrokerBusy={setBusy} data={data} records={records} saveState={saveState} onCaseSaved={onCaseSaved}/>}
     <IntakeSupportPanel data={data} records={records} onCaseSaved={onCaseSaved}/>
     <div className="pilot-preflight-control">
       <Button size="sm" variant="outline" disabled={busy||saveState!=="saved"}
@@ -237,4 +165,118 @@ export function SubmissionPanel({data,records,saveState,onCaseSaved,onNavigate}:
     {message&&<p role="status" className="pilot-result">{message}</p>}
     <small>ZIP is stored only as a browser download. Email and insurer submission are always manual.</small>
   </section>;
+}
+
+type AuthProps = Pick<Props,"data"|"records"|"saveState"|"onCaseSaved"> & { auditor?:boolean; brokerBusy?:boolean; setBrokerBusy?:(busy:boolean)=>void };
+export function ChangeAuthorizationPanel(props:AuthProps) {
+  const {data,records}=props;
+  const identity=JSON.stringify([data.case_id, data.insured.name, data.insured.co_insured, primaryTransactionType(data),
+    data.transaction_authorization, records.map(r=>[r.id,r.sourceHash,r.currentSourceHash,r.staleExtraction,r.logicalDocuments?.map(s=>[s.id,s.documentType,s.startPage,s.endPage,s.presenceStatus]),r.withdrawnSectionRanges])]);
+  return <AuthorizationForm key={identity} {...props}/>;
+}
+
+function AuthorizationForm({data,records,saveState,onCaseSaved,auditor=false,brokerBusy,setBrokerBusy}:AuthProps) {
+  const [pending,setPending]=useState(false);
+  const busy=brokerBusy??pending, setBusy=setBrokerBusy??setPending;
+  const [message,setMessage]=useState("");
+  const [local,setLocal]=useState<boolean|null>(auditor&&data.transaction_authorization?.verified_by==="Local Auditor"?null:false);
+  const active=useRef(true);
+  const auth=data.transaction_authorization;
+  useEffect(()=>{
+    active.current=true;
+    let ignore=false;
+    if(auditor && auth?.verified_by==="Local Auditor"){
+      localChangeReview(data.case_id).then(current=>{
+        if(!ignore)setLocal(Boolean(current && current.document_id===auth.document_id && current.source_sha256===auth.source_sha256 &&
+          current.logical_document_id===auth.logical_document_id && current.verified_at===auth.verified_at));
+      }).catch(()=>{if(!ignore)setMessage("Local review could not be checked. Reload before relying on this record.");});
+    }
+    return ()=>{ignore=true;active.current=false;};
+  },[auditor,auth,data.case_id]);
+  const change=isPolicyChange(data);
+  const [evidenceChoice,setEvidenceChoice] = useState("");
+  const [signerEvidence,setSignerEvidence] = useState<Record<string,string>>({});
+  const [signaturePages,setSignaturePages] = useState<Record<string,string>>({});
+  const [signerConfirmed,setSignerConfirmed] = useState<Record<string,boolean>>({});
+  const transaction = primaryTransactionType(data);
+  const options=useMemo(() => {
+    const accepted = transaction === "CANCELLATION" ? ["CANCELLATION_REQUEST"] :
+      transaction === "NAME_CHANGE" ? ["POLICY_CHANGE","OPCF_FORM"] :
+      transaction === "PAYMENT_CHANGE" ? ["PAYMENT_AUTHORIZATION","POLICY_CHANGE"] :
+      ["POLICY_CHANGE","OPCF_FORM"];
+    return records.filter(r => !r.staleExtraction && r.sourceHash &&
+      (!r.currentSourceHash || r.currentSourceHash === r.sourceHash)).flatMap(r =>
+      (r.logicalDocuments === undefined ?
+        [{id:undefined,documentType:r.documentType,presenceStatus:"FOUND" as const,
+          startPage:undefined as number|undefined,endPage:undefined as number|undefined}] :
+        r.logicalDocuments).filter(section=>section.presenceStatus==="FOUND" && accepted.includes(section.documentType))
+        .filter(section => !(r.withdrawnSectionRanges??[]).some(w =>
+          (section.startPage??1)<=w.endPage && (section.endPage??section.startPage??1)>=w.startPage))
+        .map(s=>({id:`${r.id}::${s.id??""}`,
+          documentId:r.id,logicalId:s.id,
+          label:`${r.fileName} — ${s.documentType}${s.startPage?` p.${s.startPage}–${s.endPage??s.startPage}`:""}`}))
+    );
+  },[records,transaction]);
+  const policyholders=[data.insured.name,...(data.insured.co_insured??[]).map(person=>person.name)].filter(Boolean);
+  const mustConfirmSigners=change&&(policyholders.length>1||transaction==="CANCELLATION");
+  async function confirmAuthorization(verified:boolean) {
+    const selected=options.find(o=>o.id===evidenceChoice)??options[0];
+    if(verified&&!selected){setMessage("Upload and classify an authorized, signed change form first.");return;}
+    if(verified&&!window.confirm("Have you opened the source and visually verified the client's authorization for this exact policy change?"))
+      return;
+    const signers=verified&&mustConfirmSigners?policyholders.map(name=>{
+      const selectedSigner=options.find(o=>o.id===signerEvidence[name])??selected;
+      return {name,documentId:selectedSigner?.documentId??"",logicalDocumentId:selectedSigner?.logicalId,
+        signaturePage:Number(signaturePages[name]),verified:signerConfirmed[name]===true};
+    }):undefined;
+    if(verified&&mustConfirmSigners&&(!signers?.length||signers.some(s=>!s.verified||!Number.isInteger(s.signaturePage)||s.signaturePage<1))){
+      setMessage("Confirm each policyholder's actual signature and enter the exact document page for each signer.");return;
+    }
+    setBusy(true);
+    try { const next=await pilotAuthorize(data.case_id,{verified,documentId:selected?.documentId,logicalDocumentId:selected?.logicalId,signers});
+      if(!active.current)return;
+      onCaseSaved(next);setMessage(verified?"Change authorization recorded with the original evidence hash.":"Change authorization revoked.");
+    } catch(e){setMessage(e instanceof Error?e.message:"Could not verify change authorization.");}
+    finally{setBusy(false);}
+  }
+  if(auditor && local===null)return <div role="status">{message||"Checking local authorization…"}</div>;
+  const bound=local && options.some(o=>o.documentId===auth?.document_id && o.logicalId===auth.logical_document_id
+    && records.some(r=>r.id===o.documentId && r.sourceHash===auth.source_sha256));
+  return (<div className="pilot-auth-control">
+      {message&&<p role="status">{message}</p>}
+      {auditor&&<p><strong>Local Auditor review</strong> · Current attachment only. Broker history does not confirm this file or clear other holds.</p>}
+      <p><strong>Policy Change authorization</strong> (separate from a New Business Signed Application)</p>
+      {auditor && auth?.verified && !bound && <p>Previous record: {auth.verified_by}. No current local confirmation established.</p>}
+      {(auditor ? bound : auth?.verified) && data.transaction_authorization ?
+        <><p>Verified: {data.transaction_authorization.authorization_type} · {data.transaction_authorization.verified_by}</p>
+          {!auditor && <Button variant="outline" size="sm" disabled={busy} onClick={()=>void confirmAuthorization(false)}>Revoke verification</Button>}</> :
+        <><label>Signed change document
+          <select aria-label="Signed policy change authorization" value={evidenceChoice||options[0]?.id||""}
+            onChange={e=>{setEvidenceChoice(e.target.value);setSignerConfirmed({});setSignerEvidence({});setSignaturePages({});}}>
+            {options.length===0&&<option value="">No eligible authorization found</option>}
+            {options.map(o=><option key={o.id} value={o.id}>{o.label}</option>)}
+          </select></label>
+          {options.length>0&&<a target="_blank" rel="noreferrer" href={
+            (process.env.NEXT_PUBLIC_BROKERDESK_LOCAL_API_URL??"http://127.0.0.1:47831")+
+              "/documents/"+encodeURIComponent((options.find(o=>o.id===evidenceChoice)??options[0]).documentId)+"/file"
+          }>Open source before confirming</a>}
+          {mustConfirmSigners&&<div className="pilot-signer-evidence">
+            <p>Each distinct policyholder must sign. Open the original source and manually verify the actual signature on the indicated page.</p>
+            {policyholders.map(name=><div key={name}>
+              <strong>{name}</strong>
+              <label>Signed document section
+                <select aria-label={"Signature evidence for "+name} value={signerEvidence[name]||evidenceChoice||options[0]?.id||""}
+                  onChange={e=>{setSignerConfirmed(v=>({...v,[name]:false}));setSignaturePages(v=>({...v,[name]:""}));setSignerEvidence({...signerEvidence,[name]:e.target.value});}}>
+                  {options.map(o=><option key={o.id} value={o.id}>{o.label}</option>)}
+                </select>
+              </label>
+              <label>Signature page <input aria-label={"Signature page for "+name} type="number" min="1"
+                value={signaturePages[name]??""} onChange={e=>{setSignerConfirmed(v=>({...v,[name]:false}));setSignaturePages({...signaturePages,[name]:e.target.value});}}/></label>
+              <label><input type="checkbox" checked={signerConfirmed[name]===true}
+                onChange={e=>setSignerConfirmed(previous=>({...previous,[name]:e.target.checked}))}/>
+                I visually verified {name}'s distinct signature on that page.</label>
+            </div>)}
+          </div>}
+          <Button variant="outline" size="sm" disabled={busy||!options.length||(auditor&&saveState!=="saved")} onClick={()=>void confirmAuthorization(true)}>{auditor?"Confirm current authorization as Local Auditor":"Verify authorization"}</Button></>}
+    </div>);
 }
