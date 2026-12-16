@@ -18,14 +18,14 @@ const caseTypeLabels: Record<string,string> = {
 };
 type Channel = "new-business" | "policy-change";
 const available = process.env.NEXT_PUBLIC_BROKERDESK_MODE !== "broker";
-function ImportRetry({packageId,busy,onRetry}:{packageId:string;busy:boolean;onRetry:(id:string,file:File)=>Promise<void>}) {
+function ImportRetry({packageId,busy,onRetry,onSelect}:{packageId:string;busy:boolean;onSelect:()=>void;onRetry:(id:string,file:File)=>Promise<void>}) {
   const [file,setFile]=useState<File>();
   const picker=useRef<HTMLInputElement>(null),pickerId=useId(),helpId=useId();
   return <div className="pilot-task-actions" style={{display:"grid",gap:8,width:300,maxWidth:"100%"}}>
     <label htmlFor={pickerId}>Original BDZIP</label>
     <input id={pickerId} ref={picker} aria-label={`Original BDZIP for ${packageId}`} aria-describedby={helpId}
       type="file" accept=".bdzip,.zip" hidden disabled={busy}
-      onChange={event=>setFile(event.currentTarget.files?.[0])}/>
+      onChange={event=>{const selected=event.currentTarget.files?.[0];setFile(selected);if(selected)onSelect();}}/>
     <button type="button" disabled={busy} aria-describedby={helpId} onClick={()=>picker.current?.click()}>
       Choose original BDZIP
     </button>
@@ -74,6 +74,7 @@ export default function PilotInbox() {
   const [recoveryError,setRecoveryError] = useState("");
   const [channel,setChannel] = useState<Channel>("new-business");
   const [message,setMessage] = useState("");
+  const [retryError,setRetryError] = useState<{packageId:string;text:string}>();
   const [busy,setBusy] = useState(false);
   const refresh=useCallback(async()=>{
     const [a,b,recovery]=await Promise.allSettled([
@@ -87,7 +88,7 @@ export default function PilotInbox() {
   useEffect(()=>{if(available)void refresh().catch(e=>setMessage(e instanceof Error?e.message:"Inbox unavailable."));},[refresh]);
   async function importFile(file:File|undefined) {
     if(!file)return;
-    setBusy(true);setMessage("");
+    setBusy(true);setMessage("");setRetryError(undefined);
     try {const result=await pilotImport(file);
       setMessage(result.duplicate?`Already imported; existing Case ${result.case_id}. No duplicate was created.`:
         `Imported ${result.package_id}. Routed into ${result.system}.`);
@@ -100,12 +101,12 @@ export default function PilotInbox() {
   }
   async function retryImport(packageId:string,file:File) {
     if(busy)return;
-    setBusy(true);setMessage("");
+    setBusy(true);setMessage("");setRetryError(undefined);
     try {
       const result=await pilotRetryInterruptedImport(packageId,file);
       setMessage(`Recovered ${result.package_id}. Routed into ${result.system}.`);
       setChannel(result.system as Channel);
-    } catch(error) {setMessage(error instanceof Error?error.message:"Import retry failed.");}
+    } catch(error) {setRetryError({packageId,text:error instanceof Error?error.message:"Import retry failed."});}
     finally {
       await refresh().catch(()=>setMessage(current=>`${current} Inbox refresh failed.`.trim()));
       setBusy(false);
@@ -113,14 +114,14 @@ export default function PilotInbox() {
   }
   async function recoverImportLock(preview:ImportLockRecoveryPreview) {
     if(busy)return;
-    setBusy(true);setMessage("");
+    setBusy(true);setMessage("");setRetryError(undefined);
     try {await pilotRecoverImportLock(preview);setMessage("Exited-holder lock recovered and audited. Pending files and history were preserved. Review the refreshed import before selecting Retry.");}
     catch(error){setMessage(error instanceof Error?error.message:"Lock recovery was not confirmed. Refresh Inbox.");}
     finally{await refresh().catch(()=>setMessage(current=>current+" Inbox refresh failed."));setBusy(false);}
   }
   async function discardImport(preview:InterruptedDiscardPreview) {
     if(busy)return;
-    setBusy(true);setMessage("");
+    setBusy(true);setMessage("");setRetryError(undefined);
     try {
       const result=await pilotDiscardInterruptedImport(preview);
       setMessage(`Discarded empty interruption ${result.package_id}. Untracked files and audit history were preserved.`);
@@ -131,7 +132,7 @@ export default function PilotInbox() {
     }
   }
   async function takeAction(id:string,action:"claim"|"release"|"complete") {
-    setBusy(true);setMessage("");
+    setBusy(true);setMessage("");setRetryError(undefined);
     try {await pilotTaskAction(id,action);await refresh();setMessage(`Task ${action} completed.`);}
     catch(e){setMessage(e instanceof Error?e.message:"Task action failed.");}
     finally{setBusy(false);}
@@ -153,6 +154,7 @@ export default function PilotInbox() {
           disabled={busy} onChange={e=>{const file=e.currentTarget.files?.[0];void importFile(file);e.currentTarget.value="";}}/>
       </label>
       <small>Allowed trial IDs: PILOT-BROKER-1 / PILOT-BROKER-2. Broker identity is self-reported during this pilot, not digitally signed.</small>
+      {retryError&&<p role="status" className="pilot-inbox-result">{retryError.text}</p>}
       {message&&<p role="status" className="pilot-inbox-result">{message}</p>}
     </section>
     <section className="pilot-tasks" aria-label="Interrupted imports" aria-live="polite">
@@ -168,7 +170,8 @@ export default function PilotInbox() {
           <p><strong>{item.handling==="RETRY_CANDIDATE"?"Retry candidate":"Manual inspection required"}</strong></p>
           {item.reason==="LOCK_PRESENT"&&item.package_id&&<ImportLockRecovery packageId={item.package_id} busy={busy} onRecover={recoverImportLock}/>}
           {item.handling==="RETRY_CANDIDATE"&&item.package_id&&<>
-            <ImportRetry packageId={item.package_id} busy={busy} onRetry={retryImport}/>
+            <ImportRetry packageId={item.package_id} busy={busy} onRetry={retryImport}
+              onSelect={()=>setRetryError(current=>current?.packageId===item.package_id?undefined:current)}/>
             <ImportDiscard packageId={item.package_id} busy={busy} onDiscard={discardImport}/>
           </>}
         </div>
