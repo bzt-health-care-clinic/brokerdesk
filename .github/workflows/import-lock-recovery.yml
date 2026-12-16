@@ -115,6 +115,19 @@ jobs:
           foreach ($expected in @('# tests 5', '# pass 5', '# fail 0', '# skipped 0')) {
             if ($tap -notmatch ('(?m)^' + [regex]::Escape($expected) + '\r?$')) { throw 'Focused provenance coverage/count mismatch; no skip accepted' }
           }
+      - name: Auditor undo and reconfirm with live synthetic HTTP and headless Chrome
+        timeout-minutes: 3
+        run: |
+          $env:BD_TEST_PLAYWRIGHT = Join-Path $PWD 'node_modules/playwright/index.mjs'
+          if (-not (Test-Path -LiteralPath $env:BD_TEST_PLAYWRIGHT)) { throw 'Pinned Playwright prerequisite missing' }
+          node --experimental-transform-types --disable-warning=ExperimentalWarning --test --test-timeout=90000 --test-reporter=tap tests/current-reviewed-v04-handoff.test.mjs *> "$env:RUNNER_TEMP\auditor-undo.tap"
+          $testExit = $LASTEXITCODE
+          Get-Content "$env:RUNNER_TEMP\auditor-undo.tap" -Tail 25
+          if ($testExit -ne 0) { exit $testExit }
+          $tap = Get-Content "$env:RUNNER_TEMP\auditor-undo.tap" -Raw
+          foreach ($expected in @('# PASS headless Auditor form + real HTTP undo', '# PASS headless Auditor form + real HTTP confirm', '# PASS headless Auditor form + real HTTP readonly', '# tests 1', '# pass 1', '# fail 0', '# skipped 0')) {
+            if ($tap -notmatch ('(?m)^' + [regex]::Escape($expected) + '\r?$')) { throw "Missing Auditor undo evidence $expected" }
+          }
       - name: Actual history and authorization component checks (six checks, headless Chrome)
         timeout-minutes: 2
         run: |
