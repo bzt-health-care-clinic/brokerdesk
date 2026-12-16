@@ -13,6 +13,8 @@ test('current opt-in v0.4 HTTP handoff preserves Broker reviewed provenance/hist
   const bytes=makePdf([{lines:['SYNTHETIC ONLY - NOT A REAL POLICY','Cancellation Request','SYNTHETIC POLICY PERSON','Requested cancellation effective: '+day,'Manual original checked for fixture only']}]);
   br.saveDocument(item.case_id,{id:'SYN_REQUEST_V04',fileName:'synthetic-cancellation.pdf',mimeType:'application/pdf',size:bytes.length,documentType:'CANCELLATION_REQUEST',state:'UPLOADED',classification:{documentType:'CANCELLATION_REQUEST',confidence:1,reason:'Synthetic manual request'},logicalDocuments:[{id:'SYN_SECTION_V04',physicalFileId:'SYN_REQUEST_V04',documentType:'CANCELLATION_REQUEST',title:'Synthetic request',presenceStatus:'FOUND',parseStatus:'NOT_EVALUATED',validationStatus:'NOT_EVALUATED',classificationSource:'MANUAL',startPage:1,endPage:1}]},bytes,'synthetic-cancellation.pdf');br.saveTransactionAuthorization(item.case_id,{verified:true,documentId:'SYN_REQUEST_V04',logicalDocumentId:'SYN_SECTION_V04',signers:[{name:item.insured.name,documentId:'SYN_REQUEST_V04',logicalDocumentId:'SYN_SECTION_V04',signaturePage:1,verified:true}]});
   broker=await api(bp,'broker',true);auditor=await api(ap,'auditor',false);const path='/cases/'+item.case_id,reviewPath=path+'/broker-review',exportPath=path+'/bdzip';
+  const brokerRevoked=await json(await send(broker,path+'/change-authorization',{verified:false,documentId:'SYN_REQUEST_V04'}));
+  assert(!brokerRevoked.transaction_authorization);
   const brokerProof=await json(await send(broker,path+'/change-authorization',{verified:true,documentId:'SYN_REQUEST_V04',logicalDocumentId:'SYN_SECTION_V04',signers:[{name:item.insured.name,documentId:'SYN_REQUEST_V04',logicalDocumentId:'SYN_SECTION_V04',signaturePage:1,verified:true}]}));
   assert.equal(brokerProof.transaction_authorization.verified_by,'Local Broker');
   assert(brokerProof.transaction_authorization.signers.every(s=>s.verified_by==='Local Broker'));
@@ -103,6 +105,14 @@ test('current opt-in v0.4 HTTP handoff preserves Broker reviewed provenance/hist
   assert.equal(localA.transaction_authorization.source_sha256,hash(bytes));
   assert.equal(ar.getCase(id).documents.find(d=>d.category==='payment_authorization').received,false);
   assert.equal(ar.listDocuments(id).find(d=>d.id===unrelated.id).state,'UPLOADED');
+  const endpoint='/cases/'+id+'/change-authorization';
+  const binding=async()=>json(await fetch(auditor.origin+endpoint));
+  const undoRequest=async()=>{
+    const {local,undoVersion}=await binding();
+    assert(Number.isSafeInteger(undoVersion));
+    return {verified:false,undoVersion,documentId:local.document_id,logicalDocumentId:local.logical_document_id,sourceHash:local.source_sha256};
+  };
+  const beforeReplace=await undoRequest();
   const sameBytes=await upload('/documents/'+restored.id+'/replace','SYN_RETURN_A_NEW',bytes);
   assert.equal(sameBytes.sourceHash,restored.sourceHash);
   assert(!ar.getCase(id).transaction_authorization,'same-name same-byte new file cannot inherit local confirmation');
@@ -136,6 +146,67 @@ test('current opt-in v0.4 HTTP handoff preserves Broker reviewed provenance/hist
   assert((await json(await fetch(auditor.origin+'/cases/'+id+'/preflight'))).blockers.some(b=>b.field==='document:payment_authorization'));
   assert.equal(fresh.status,'in_review');
   assert.deepEqual(await getSheet(),received);
+  const undo=await undoRequest();
+  const rejectUndo=async request=>{await json(await send(auditor,endpoint,request),409);};
+  const checkState=async verified=>{
+    assert.equal(Boolean((await binding()).local),verified);
+    assert.equal(ar.getCase(id).status,'in_review');
+    assert.deepEqual(await getSheet(),received);
+    const preflight=await json(await fetch(auditor.origin+'/cases/'+id+'/preflight'));
+    assert.equal(preflight.passed,false);
+    assert(preflight.blockers.some(b=>b.field==='document:payment_authorization'));
+    assert.equal(preflight.blockers.some(b=>b.code==='INTAKE_CHANGE_AUTHORIZATION'),!verified);
+  };
+  const restart=async()=>{
+    await auditor.close();auditor=null;adb.close();adb=openDatabase(ap.database);
+    ar=new LocalRepositories(adb,ap);auditor=await api(ap,'auditor',false);
+  };
+  await rejectUndo(beforeReplace);
+  await rejectUndo({...undo,documentId:beforeReplace.documentId});
+  await rejectUndo({...undo,logicalDocumentId:beforeReplace.logicalDocumentId});
+  await rejectUndo({...undo,undoVersion:undefined});
+  await checkState(true);
+  const browserAction=async action=>{
+    const {exerciseForm}=await import('./auditor-undo.browser.mjs');
+    await exerciseForm(auditor.origin,ar.getCase(id),ar.listDocuments(id),action);
+    return ar.getCase(id);
+  };
+  const withBrowser=Boolean(process.env.BD_TEST_PLAYWRIGHT);
+  const undone=withBrowser ? await browserAction('undo') : await json(await send(auditor,endpoint,undo));
+  assert(!undone.transaction_authorization);
+  await rejectUndo(undo);
+  await restart();await checkState(false);
+  const confirmedAgain=withBrowser ? await browserAction("confirm") : await json(await send(auditor,endpoint,{verified:true,documentId:sameBytes.id,
+    logicalDocumentId:sameBytes.id+'S',signers:[{name:fresh.insured.name,documentId:sameBytes.id,
+      logicalDocumentId:sameBytes.id+'S',signaturePage:1,verified:true}]}));
+  assert.equal(confirmedAgain.transaction_authorization.verified_by,'Local Auditor');
+  await restart();await checkState(true);
+  const latest=await undoRequest();
+  // Isolate the status guard without marking a blocked synthetic case as completed.
+  for(const status of ['keyed','ready_to_key_in','new']){
+    const stored={...ar.getCase(id),status};
+    const guard=Object.create(ar);
+    guard.getCase=()=>stored;
+    guard.upsertCase=()=>assert.fail('must reject before any case write');
+    assert.throws(()=>guard.saveTransactionAuthorization(id,latest,'Local Auditor'),/no longer available to undo/);
+    assert.equal(stored.status,status);
+    assert(stored.transaction_authorization);
+  }
+  assert.notEqual(latest.undoVersion,undo.undoVersion);
+  await rejectUndo(undo);
+  await checkState(true);
+  await json(await send(auditor,'/cases/'+id,{case:{...ar.getCase(id),status:'incomplete'}},'PUT'));
+  assert.equal((await binding()).undoVersion,null);
+  await rejectUndo(latest);
+  assert.equal(ar.getCase(id).status,'incomplete');
+  assert.equal((await localBinding()).document_id,sameBytes.id);
+  if(withBrowser)await browserAction("readonly");
+  const revokes=adb.prepare("SELECT details_json FROM audit_events WHERE case_id=? AND action='TRANSACTION_AUTH_REVOKED'").all(id);
+  assert.equal(revokes.length,1);
+  const details=JSON.parse(revokes[0].details_json);
+  assert.equal(details.actor,'Local Auditor');assert.equal(details.undoneEventId,undo.undoVersion);
+  assert.deepEqual(await getSheet(),received);
+  console.log('PASS current-only Auditor undo, duplicate and stale rejection, reopens, independent hold and audit');
   console.log('PASS gap: exact old package replay twice creates no extra import/confirmation; current source and pending requirements remain authoritative');
   console.log('PASS gap: HTTP same-name A-B-A and same-byte replacement stay unconfirmed after reopen; one explicit local confirmation binds only its current file');
 

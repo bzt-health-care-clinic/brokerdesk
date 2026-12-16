@@ -170,7 +170,7 @@ export function SubmissionPanel({data,records,saveState,onCaseSaved,onNavigate}:
 type AuthProps = Pick<Props,"data"|"records"|"saveState"|"onCaseSaved"> & { auditor?:boolean; brokerBusy?:boolean; setBrokerBusy?:(busy:boolean)=>void };
 export function ChangeAuthorizationPanel(props:AuthProps) {
   const {data,records}=props;
-  const identity=JSON.stringify([data.case_id, data.insured.name, data.insured.co_insured, primaryTransactionType(data),
+  const identity=JSON.stringify([data.case_id, props.auditor && data.status, data.insured.name, data.insured.co_insured, primaryTransactionType(data),
     data.transaction_authorization, records.map(r=>[r.id,r.sourceHash,r.currentSourceHash,r.staleExtraction,r.logicalDocuments?.map(s=>[s.id,s.documentType,s.startPage,s.endPage,s.presenceStatus]),r.withdrawnSectionRanges])]);
   return <AuthorizationForm key={identity} {...props}/>;
 }
@@ -180,13 +180,15 @@ function AuthorizationForm({data,records,saveState,onCaseSaved,auditor=false,bro
   const busy=brokerBusy??pending, setBusy=setBrokerBusy??setPending;
   const [message,setMessage]=useState("");
   const [local,setLocal]=useState<boolean|null>(auditor&&data.transaction_authorization?.verified_by==="Local Auditor"?null:false);
+  const [undoVersion,setUndoVersion]=useState<number|null>(null);
   const active=useRef(true);
   const auth=data.transaction_authorization;
   useEffect(()=>{
     active.current=true;
     let ignore=false;
     if(auditor && auth?.verified_by==="Local Auditor"){
-      localChangeReview(data.case_id).then(current=>{
+      localChangeReview(data.case_id).then(({local:current,undoVersion})=>{
+        if(!ignore)setUndoVersion(undoVersion);
         if(!ignore)setLocal(Boolean(current && current.document_id===auth.document_id && current.source_sha256===auth.source_sha256 &&
           current.logical_document_id===auth.logical_document_id && current.verified_at===auth.verified_at));
       }).catch(()=>{if(!ignore)setMessage("Local review could not be checked. Reload before relying on this record.");});
@@ -219,6 +221,22 @@ function AuthorizationForm({data,records,saveState,onCaseSaved,auditor=false,bro
   },[records,transaction]);
   const policyholders=[data.insured.name,...(data.insured.co_insured??[]).map(person=>person.name)].filter(Boolean);
   const mustConfirmSigners=change&&(policyholders.length>1||transaction==="CANCELLATION");
+  async function undoLocalReview() {
+    if(!auditor || busy || !bound || !auth || !undoVersion || data.status!=="in_review" || saveState!=="saved")return;
+    if(!window.confirm("Undo this Local Auditor confirmation? Broker history and other holds will remain."))return;
+    setBusy(true);
+    try {
+      const next=await pilotAuthorize(data.case_id,{verified:false,undoVersion,
+        documentId:auth.document_id,logicalDocumentId:auth.logical_document_id,sourceHash:auth.source_sha256});
+      if(active.current)onCaseSaved(next);
+    } catch {
+      if(active.current){
+        setUndoVersion(null);
+        setLocal(null);
+        setMessage("Could not verify the current confirmation. Reload the case before continuing.");
+      }
+    } finally { if(active.current)setBusy(false); }
+  }
   async function confirmAuthorization(verified:boolean) {
     const selected=options.find(o=>o.id===evidenceChoice)??options[0];
     if(verified&&!selected){setMessage("Upload and classify an authorized, signed change form first.");return;}
@@ -249,6 +267,10 @@ function AuthorizationForm({data,records,saveState,onCaseSaved,auditor=false,bro
       {auditor && auth?.verified && !bound && <p>Previous record: {auth.verified_by}. No current local confirmation established.</p>}
       {(auditor ? bound : auth?.verified) && data.transaction_authorization ?
         <><p>Verified: {data.transaction_authorization.authorization_type} · {data.transaction_authorization.verified_by}</p>
+          {auditor && data.status==="in_review" && undoVersion!=null &&
+            <Button variant="outline" size="sm" disabled={busy||saveState!=="saved"} onClick={()=>void undoLocalReview()}>
+              Undo Local Auditor confirmation
+            </Button>}
           {!auditor && <Button variant="outline" size="sm" disabled={busy} onClick={()=>void confirmAuthorization(false)}>Revoke verification</Button>}</> :
         <><label>Signed change document
           <select aria-label="Signed policy change authorization" value={evidenceChoice||options[0]?.id||""}

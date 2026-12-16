@@ -636,6 +636,17 @@ export class LocalRepositories {
     return auth.signers.every(s=>{const v=this.evidenceReference(item,s.document_id,s.logical_document_id,allowed);return Boolean(s.verified_at&&s.verified_by&&v&&v.logicalDocumentId&&v.hash===s.source_sha256&&v.type===s.document_type&&v.startPage===s.start_page&&v.endPage===s.end_page&&Number.isInteger(s.signature_page)&&Number.isInteger(v.startPage)&&Number.isInteger(v.endPage)&&s.signature_page>=v.startPage&&s.signature_page<=v.endPage)});
 
   }
+  localAuditorVersion(item) {
+    const auth = item.transaction_authorization;
+    if (auth?.verified_by !== "Local Auditor" || !this.transactionAuthorizationStillValid(item)) return null;
+    // The local audit sequence changes even on same-millisecond reconfirmation.
+    const event = this.db.prepare(`SELECT id, document_id, action, json_extract(details_json,'$.actor') AS role
+      FROM audit_events WHERE case_id=? AND action IN
+      ('TRANSACTION_AUTH_VERIFIED','TRANSACTION_AUTH_REVOKED','TRANSACTION_AUTH_WITHDRAWN')
+      ORDER BY id DESC LIMIT 1`).get(item.case_id);
+    return event?.action === "TRANSACTION_AUTH_VERIFIED" && event.role === "Local Auditor" &&
+      event.document_id === auth.document_id ? event.id : null;
+  }
   saveTransactionAuthorization(caseId, requested, actor = "Local Broker") {
     this.db.exec("BEGIN IMMEDIATE");
     try {
@@ -663,13 +674,22 @@ export class LocalRepositories {
           document_id:ref.documentId,logical_document_id:ref.logicalDocumentId,document_type:ref.type,source_sha256:ref.hash,verified_at:now(),verified_by:actor,start_page:ref.startPage,end_page:ref.endPage,...(signers.length?{signers}:{})
         };
       } else {
+        if (actor === "Local Auditor") {
+          const version = item.status === "in_review" ? this.localAuditorVersion(item) : null;
+          const auth = item.transaction_authorization;
+          if (requested.verified !== false || item.status !== "in_review" || !version ||
+              requested.undoVersion !== version || requested.documentId !== auth.document_id ||
+              requested.logicalDocumentId !== auth.logical_document_id || requested.sourceHash !== auth.source_sha256)
+            throw signatureError("This review is no longer available to undo. Reload the case.", 409);
+        }
         delete next.transaction_authorization;
         if (next.status === "keyed") next.status = "incomplete";
       }
       this.upsertCase({case:next}, "UPDATE_CASE", {trustedSignature:true});
       audit(this.db, requested.verified ? "TRANSACTION_AUTH_VERIFIED" : "TRANSACTION_AUTH_REVOKED", {
         caseId, documentId: requested.documentId ?? item.transaction_authorization?.document_id ?? null,
-        details: { actor, authorizationType: next.transaction_authorization?.authorization_type ?? null } });
+        details: { actor, ...(!requested.verified && actor === "Local Auditor" ? { undoneEventId: requested.undoVersion } : {}),
+          authorizationType: next.transaction_authorization?.authorization_type ?? null } });
       this.db.exec("COMMIT");
       return this.getCase(caseId);
     } catch (e) { this.db.exec("ROLLBACK"); throw e; }

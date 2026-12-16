@@ -157,9 +157,8 @@ export const server = http.createServer(async (request, response) => {
       const item = repositories.getCase(authorizeChange[1]);
       if (!item) return sendJson(response, request, 404, { error: "Case not found" });
       const auth = item.transaction_authorization;
-      const local = auth?.verified_by === "Local Auditor" && repositories.transactionAuthorizationStillValid(item)
-        && db.prepare("SELECT 1 FROM audit_events WHERE case_id=? AND document_id=? AND action='TRANSACTION_AUTH_VERIFIED' AND json_extract(details_json,'$.actor')='Local Auditor' LIMIT 1").get(item.case_id, auth.document_id);
-      return sendJson(response, request, 200, { local: local ? {
+      const version = repositories.localAuditorVersion(item);
+      return sendJson(response, request, 200, { undoVersion: item.status === "in_review" ? version : null, local: version ? {
         document_id: auth.document_id, logical_document_id: auth.logical_document_id,
         source_sha256: auth.source_sha256, verified_at: auth.verified_at
       } : null });

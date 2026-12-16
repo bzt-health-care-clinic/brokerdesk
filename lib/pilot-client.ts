@@ -47,12 +47,12 @@ export async function pilotCompareInsuredNames(id:string,request:{
   return response.json();
 }
 type LocalReviewBinding = Pick<ChangeAuthorization,"document_id"|"logical_document_id"|"source_sha256"|"verified_at">;
-export async function localChangeReview(id: string): Promise<LocalReviewBinding | null> {
+export async function localChangeReview(id: string): Promise<{local: LocalReviewBinding | null; undoVersion: number | null}> {
   const response = await checked(await fetch(API+"/cases/"+encodeURIComponent(id)+"/change-authorization", {cache:"no-store"}));
-  return (await response.json() as {local: LocalReviewBinding | null}).local;
+  return response.json();
 }
 export async function pilotAuthorize(id: string,
-  request: {verified: boolean; documentId?: string; logicalDocumentId?: string; signers?: Array<{
+  request: {verified: boolean; documentId?: string; logicalDocumentId?: string; undoVersion?: number; sourceHash?: string; signers?: Array<{
     name:string;documentId:string;logicalDocumentId?:string;signaturePage:number;verified:boolean;
   }>; }): Promise<InsuranceCase> {
   const response = await checked(await fetch(`${API}/cases/${encodeURIComponent(id)}/change-authorization`,{
